@@ -528,6 +528,16 @@ class TaskRegistry:
 # takes the whole instance down: the singleton is replaced, the event loop this
 # driver polls from is orphaned, and every later call fails with "no QGIS". Refuse
 # it with an explanation instead of letting one bad call cost the whole session.
+def _platform_name():
+    """Qt platform plugin in use ("windows", "offscreen", ...), else an empty string."""
+    try:
+        from qgis.core import QgsApplication
+        inst = QgsApplication.instance()
+        return QgsApplication.platformName() if inst is not None else ""
+    except Exception:  # noqa: BLE001 - reporting the platform must never be fatal
+        return ""
+
+
 _INSTANCE_KILLERS = re.compile(r"\b(initQgis|QgsApplication)\s*\(", re.I)
 
 
@@ -926,18 +936,45 @@ class LiveDriver:
             "fonts": self._font_count(),
         }
 
-    @staticmethod
     def _screenshot(self, cid, cmd, reply):
         """Save the map canvas (default) or the main window as PNG."""
         path = cmd.get("path") or os.path.join(self.dir, f"shot-{cid}.png")
         target = cmd.get("target", "canvas")
+        # Grabbing a widget on an offscreen platform waits for a frame that never comes,
+        # which the client reports as "its GUI thread has not ticked" - a wrong diagnosis
+        # for a session that simply has no window.
+        plat = _platform_name()
+        if self.iface is None or plat in ("offscreen", "minimal", ""):
+            why = ('the Qt platform "%s" has no window' % (plat or "none")
+                   if plat in ("offscreen", "minimal", "") else
+                   "it was started without a window (no QGIS interface)")
+            reply({"id": cid, "error": (
+                f"screenshot needs a visible QGIS window; {why}. Use qgis_map action=render "
+                "- it draws the same map offscreen, with no window involved")})
+            return
         try:
             if target == "canvas":
                 canvas = self.iface.mapCanvas() if self.iface is not None else None
                 if canvas is None:
                     reply({"id": cid, "error": "no map canvas"})
                     return
-                canvas.saveAsImage(path)
+                # saveAsImage() waits for the visible canvas to finish a render, and this
+                # code runs on the main thread, so the signal it waits for can never be
+                # delivered: the call hangs instead of returning a picture. Painting the
+                # same map settings into an image is what qgis_map action=render does.
+                from qgis.core import QgsMapSettings, QgsMapRendererCustomPainterJob
+                from qgis.PyQt.QtGui import QImage, QPainter
+                ms = QgsMapSettings(canvas.mapSettings())
+                img = QImage(ms.outputSize(), QImage.Format.Format_ARGB32)
+                img.fill(0)
+                painter = QPainter(img)
+                try:
+                    QgsMapRendererCustomPainterJob(ms, painter).renderSynchronously()
+                finally:
+                    painter.end()
+                if not img.save(path, "PNG"):
+                    reply({"id": cid, "error": f"could not write {path}"})
+                    return
             elif target in ("mainwindow", "main"):
                 if self.iface is None:
                     reply({"id": cid, "error": "no iface"})

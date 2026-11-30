@@ -714,6 +714,24 @@ comparison matches and nothing is restored; and an untouched map frame reports
 `±1.7976931348623157e+308` as its extent, which must read as "no extent" rather
 than as a frame zoomed to the whole double range.
 
+## A canvas action fails fast, it never blocks
+
+`screenshot` was broken for several releases and nobody noticed, because the failure looked like
+something else: the method carried a stray `@staticmethod`, so `self._screenshot(cid, cmd, reply)`
+called it with one argument too few, the handler raised *before* replying, and the client — which
+only saw "no reply, heartbeat fresh" — reported *its GUI thread has not ticked for 180s*. The
+diagnosis was wrong twice over: nothing was blocking, and the answer was never coming.
+
+Three changes keep that shape of bug from hiding again:
+
+- the plugin refuses `screenshot` up front when there is no window (`iface is None`, or a Qt
+  platform of `offscreen`/`minimal`), and says what to use instead;
+- with a window it paints `canvas.mapSettings()` into a `QImage` through
+  `QgsMapRendererCustomPainterJob` rather than calling `canvas.saveAsImage()`, which waits for a
+  render signal that the main thread can never deliver to itself;
+- the client's "alive but silent" message now says the handler raised before replying and points
+  at `qgis_plugin action=log op=error`, instead of claiming a blocking Qt call.
+
 ## Docs that check themselves
 
 Three places describe one surface: the tool definitions in `tools.js`, the action

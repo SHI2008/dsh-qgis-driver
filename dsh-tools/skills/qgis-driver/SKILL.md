@@ -219,9 +219,12 @@ that has a dedicated action.
 
 ## GUI only
 
-`qgis_map action=set_extent|zoom_to_layer|screenshot` need a real canvas; the driver starts a
-headless QGIS by default and a GUI instance automatically for these four calls. Everything else
-runs headless. `screenshot` returns `{target, image_path}` like every other visual action.
+`qgis_map action=screenshot` needs a QGIS window. The driver starts QGIS headless, so on a
+normal launch it answers in milliseconds with "needs a visible QGIS window" and nothing else
+happens — use `action=render` there: it draws the same map offscreen and returns `image_path`.
+`screenshot` only adds a picture of the canvas *as the user sees it* (zoom, selection, pan), so
+reach for it when a GUI instance exists and you need that state. `action=set_extent` and
+`action=zoom_to_layer` work headless: they move the canvas extent, which `render` then honours.
 
 ## Pitfalls (each cost a debugging session)
 

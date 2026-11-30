@@ -971,8 +971,10 @@ function describeFailure(kind, detail = {}) {
       + `so this call waited ${detail.waited}s and is still queued. `
       + 'Wait for that call to finish, then retry; do not restart the instance — '
       + 'that would throw away the work and the project state. Long jobs belong in submit_qgis_async.',
-    stalled: `QGIS is alive but its GUI thread has not ticked for ${detail.waited}s — a Qt call is blocking it, `
-      + 'which is not the same as dead. Retry once; if it repeats, qgis_plugin action=restart is the way out.',
+    stalled: `QGIS is alive and idle, but nothing answered this call within ${detail.waited}s: the handler `
+      + 'raised before it could reply, which leaves the command written and never completed. '
+      + '`qgis_plugin action=log op=error` names the traceback; retry once, and if it repeats '
+      + 'the same way, report that traceback instead of restarting.',
     dead: 'the QGIS process exited while running this call — the next call starts a fresh instance, '
       + 'and anything unsaved in that project is gone.',
     unreachable: 'the command never reached commands.jsonl: nothing is reading that registry directory '

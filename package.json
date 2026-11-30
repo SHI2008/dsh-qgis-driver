@@ -1,6 +1,6 @@
 {
   "name": "dsh-qgis-driver",
-  "version": "0.1.94-rc",
+  "version": "0.1.95-rc",
   "type": "module",
   "main": "./dsh-tools/index.js",
   "icon": "./dsh-tools/icon.png",

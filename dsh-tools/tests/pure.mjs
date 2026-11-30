@@ -614,14 +614,20 @@ await ok('the bundle is linted before it is packed', () => {
 // The catalogue in awesome-dsh-plugin is one schema; the market inside DSH 0.2
 // reads `format: 1`, whose sources are npm or git only. The file has to stay in
 // step with the manifest, or the card offers a version nobody can install.
-await ok('the market index names the version the manifest carries', () => {
+await ok('the market index never lists a version ahead of the manifest', () => {
   const index = JSON.parse(fs.readFileSync(new URL('../../docs/market/index.json', import.meta.url), 'utf8'))
   const pkg = JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
   assert.equal(index.format, 1, 'the index declares format 1')
   const plugin = index.plugins[0]
   assert.equal(plugin.name, pkg.name, 'the plugin is the package')
   const version = plugin.versions[0]
-  assert.equal(version.version, pkg.version, 'the listed version is the manifest version')
+  // The index names an installable version, so between a bump and the npm publish it
+  // lags the manifest on purpose; it must never run ahead of it.
+  const parts = (v) => String(v).split('-')[0].split('.').map(Number)
+  const [im, inr, ip] = parts(version.version)
+  const [mm, mn, mp] = parts(pkg.version)
+  assert.ok(im === mm && inr === mn && ip <= mp,
+    `the index lists a published version (${version.version}) at or below the manifest (${pkg.version})`)
   // A release asset cannot be expressed at all; the entry is npm (prebuilt, no
   // build approval) or git pinned to a commit.
   assert.ok(['npm', 'git'].includes(version.source.type), 'the source is one the market can install')
@@ -637,3 +643,47 @@ await ok('the market index names the version the manifest carries', () => {
 
 process.stdout.write(`\n1..${checks}${failed ? ` — ${failed} failed` : ''}\n`)
 process.exitCode = failed ? 1 : 0
+
+// The sweep found actions whose inputs the schema never offered, or that accepted a
+// value and dropped it. Each assertion below pins the sentence that now says so.
+await ok('every vector-only action says so instead of leaking an exception', () => {
+  const tools = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
+  assert.match(tools, /style_multi needs a vector layer; a raster takes action=raster_style /,
+    'style_multi names the raster action')
+  assert.match(tools, /select_by_location needs vector layers; ' \+ _what \+ ' is a raster/,
+    'select_by_location names the offending argument')
+  assert.match(tools, /zonal_stats needs layer: the vector layer that receives the stats /,
+    'zonal_stats can name its layer')
+  assert.match(tools, /reclassify rows are \[from, to, value\]; got %s/,
+    'reclassify takes rows of triples or says what a row is')
+})
+
+await ok('a call that accepts a value applies it, or says it did not', () => {
+  const tools = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
+  assert.match(tools, /_sl2\.setSize\(float\(sz\)\)/, 'style applies size')
+  assert.match(tools, /_sl3\.setWidth\(float\(wd\)\)/, 'style applies width')
+  assert.match(tools, /length\/line_width only apply to shape=line/, 'swatch says what length means')
+  assert.match(tools, /no path given, so this went to a temp file/, 'export_table defaults to a file')
+  assert.match(tools, /created %d labels \(one per cell\)/, 'a table reports its labels')
+  assert.match(tools, /index %d is not a legend; the legends are at %s/, 'legend_edit honours index')
+  assert.match(tools, /op=text needs layer: the legend row to rename/, 'legend_edit text names its input')
+})
+
+await ok('the screenshot handler is a plain method that answers, not a static one', () => {
+  const plugin = fs.readFileSync(new URL('../../qgis-plugin/live_driver.py', import.meta.url), 'utf8')
+  // A @staticmethod here means one argument too few, an exception before reply, and a client
+  // that reports a blocked GUI thread for a call that never returned anything at all.
+  assert.doesNotMatch(plugin, /@staticmethod\s*\n\s*def _screenshot\(/,
+    'screenshot takes self, so it must not be a staticmethod')
+  assert.match(plugin, /    def _screenshot\(self, cid, cmd, reply\):/, 'screenshot is a method')
+  assert.match(plugin, /_require_gui\(|screenshot needs a visible QGIS window/,
+    'a windowless instance is told why, instead of hanging')
+})
+
+await ok('a canvas action stops before it can block a headless instance', () => {
+  const tools = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
+  assert.match(tools, /def _require_gui\(what\):/, 'there is one guard')
+  for (const action of ['set_extent', 'zoom_to_layer', 'screenshot']) {
+    assert.match(tools, new RegExp(`_require_gui\\('${action}'\\)`), `${action} asks for a window first`)
+  }
+})

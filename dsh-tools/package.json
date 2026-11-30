@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-qgis-driver",
-  "version": "0.1.94-rc",
+  "version": "0.1.95-rc",
   "private": true,
   "type": "module",
   "scripts": {

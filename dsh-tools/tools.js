@@ -239,6 +239,14 @@ def _alg_suggest(want):
         ', '.join([i for _, i in ranked[:3]]), stem)
 
 
+def _require_gui(what):
+    """Stop before a Qt call that can only block: an offscreen session has no frame to grab."""
+    from qgis.core import QgsApplication
+    _plat = QgsApplication.platformName() if QgsApplication.instance() is not None else ''
+    if iface is None or _plat in ('offscreen', 'minimal', '') or not _plat:
+        raise RuntimeError(what + ' needs a visible QGIS window; this instance runs headless (Qt platform "'
+                           + (_plat or 'none') + '"), so use action=render - it draws the same map '
+                           'without a window')
 def _snap_state():
     """The part of the project a structure undo can put back: layers, layouts, items."""
     layers = {}
@@ -560,9 +568,24 @@ if c:
 op = P.get('opacity')
 if op is not None:
     sym.setOpacity(float(op)); changed.append('opacity')
+sz = P.get('size')
+if sz is not None:
+    # The schema offers size/width, so a point layer has to resize too: reporting
+    # only "color, opacity" made a successful call look like a no-op on the map.
+    for _sl2 in sym.symbolLayers():
+        if hasattr(_sl2, 'setSize'):
+            _sl2.setSize(float(sz))
+    changed.append('size')
+wd = P.get('width')
+if wd is not None:
+    for _sl3 in sym.symbolLayers():
+        if hasattr(_sl3, 'setWidth'):
+            _sl3.setWidth(float(wd))
+    changed.append('width')
 l.setRenderer(QgsSingleSymbolRenderer(sym))
 l.triggerRepaint()
-result = {'layer': l.name(), 'changed': changed, 'color': c, 'opacity': sym.opacity()}`,
+result = {'layer': l.name(), 'changed': changed, 'color': c, 'opacity': sym.opacity(),
+          'size': sz, 'width': wd}`,
   classify: `
 l = L(P['layer'])
 field = P['field']
@@ -724,9 +747,22 @@ if path:
 elif fmt == 'json':
     result = {'fields': fields, 'rows': rows[:10000], 'truncated': len(rows) > 10000}
 else:
-    result = {'fields': fields, 'rows': len(rows), 'hint': '未指定 path，csv 需要写入文件'}`,
+    # The vector export defaults to a temp file, so the table must too: a bare row
+    # count with a hint read like a failed export, and it was the only Chinese string.
+    path = os.path.join(_OUT, l.name() + '.csv')
+    _dt = os.path.dirname(path)
+    if _dt and not os.path.isdir(_dt):
+        os.makedirs(_dt, exist_ok=True)
+    import csv
+    with open(path, 'w', encoding='utf-8-sig', newline='') as fh:
+        w = csv.writer(fh); w.writerow(fields); w.writerows(rows)
+    result = {'path': path, 'format': 'csv', 'rows': len(rows), 'columns': fields,
+              'hint': 'no path given, so this went to a temp file - pass path to choose the name'}`,
   style_multi: `
 lyr = L(P['layer'])
+if not isinstance(lyr, QgsVectorLayer):
+    raise ValueError('style_multi needs a vector layer; a raster takes action=raster_style '
+                     '(band, colors, classes)')
 fld = P.get('field')
 if not fld or lyr.fields().indexOf(fld) < 0:
     raise ValueError('field not found: ' + str(fld))
@@ -936,6 +972,10 @@ else:
 result = {'layer': l.name(), 'mode': mode, 'count': len(fids), 'selected_total': len(l.selectedFeatureIds())}`,
   select_by_location: `
 l = L(P['layer']); src = L(P['source_layer'])
+for _l2, _what in ((l, 'layer'), (src, 'source_layer')):
+    if not isinstance(_l2, QgsVectorLayer):
+        raise ValueError('select_by_location needs vector layers; ' + _what + ' is a raster'
+                         ' - raster/vector work belongs to qgis_analysis (zonal_stats, clip)')
 pred = (P.get('predicate') or 'intersects').lower()
 dist = float(P.get('distance') or 0)
 geoms = []
@@ -1169,6 +1209,7 @@ result = {'layout': lay.name(),
           'items': items}`,
   add_item: `
 lay = LAYOUT(P['layout'])
+_extra = {}
 kind = P['kind']
 x = float(P.get('x') or 0); y = float(P.get('y') or 0)
 w = P.get('width'); h = P.get('height')
@@ -1381,6 +1422,9 @@ elif kind == 'swatch':
         lay.addLayoutItem(s)
         s.attemptMove(QgsLayoutPoint(x, y, MM()))
         s.attemptResize(QgsLayoutSize(sz, sz, MM()))
+        if P.get('length') is not None or P.get('line_width') is not None:
+            _extra['warning'] = ('length/line_width only apply to shape=line; a %s swatch is '
+                                 'size x size (size=%g mm)' % (shape, sz))
     item = s
 elif kind == 'graticule':
     maps = [it for it in lay.items() if it.type() == 65639]
@@ -1422,6 +1466,7 @@ elif kind == 'graticule':
     item = m
 elif kind == 'table':
     rows = P.get('rows') or []
+    made = []
     widths = [float(v) for v in (P.get('widths') or [])]
     rh = float(P.get('row_height') or 5.2)
     fs = float(P.get('size') or 7.4)
@@ -1443,6 +1488,7 @@ elif kind == 'table':
             t.attemptResize(QgsLayoutSize(cw, rh, MM()))
             t.setHAlign(Qt.AlignmentFlag.AlignRight if al.startswith('r') else Qt.AlignmentFlag.AlignLeft)
             cx += cw
+            made.append(t)
     item = None
 else:
     raise ValueError('unknown kind: ' + str(kind))
@@ -1453,11 +1499,22 @@ if item is not None:
 else:
     rect = [x, y, float(w or sum([float(v) for v in (P.get('widths') or [])])), float(h or 0)]
 _all = [it2 for it2 in lay.items() if isinstance(it2, QgsLayoutItem)]
+if kind == 'table' and made:
+    # A table is N labels, so there is no single uuid: hand back every one of them and
+    # the box they cover, and stop claiming that nothing was created.
+    rect = [x, y, float(sum(float(v) for v in (P.get('widths') or [20.0]))),
+            float(len(rows) * float(P.get('row_height') or 5.2))]
 result = {'layout': lay.name(), 'kind': kind,
           'uuid': item.uuid() if item is not None else None,
           'rect': rect,
           'note': ('use uuid with action=update_item; indexes shift as items are added'
-                   if item is not None else 'no item was created')}
+                   if item is not None else
+                   ('created %d labels (one per cell); action=info lists them with uuids' % len(made)
+                    if made else 'no item was created'))}
+if made:
+    result['count'] = len(made)
+    result['items'] = [it3.uuid() for it3 in made]
+result.update(_extra)
 if isinstance(item, QgsLayoutItemMap):
     # A frame with no extent is a blank box that looks like a broken export; hand the
     # extent back so the caller can see what it framed before spending an export.
@@ -1621,7 +1678,21 @@ lay = LAYOUT(P['layout'])
 lgs = [it for it in lay.items() if isinstance(it, QgsLayoutItemLegend)]
 if not lgs:
     raise ValueError('layout has no legend item')
-lg = lgs[0]
+_want_uuid = P.get('uuid')
+if _want_uuid:
+    _hit = [x for x in lgs if x.uuid() == _want_uuid]
+    if not _hit:
+        raise IndexError('no legend item with uuid %s - call action=info for the current list' % _want_uuid)
+    lg = _hit[0]
+elif P.get('index') is not None:
+    _all3 = [it for it in lay.items() if isinstance(it, QgsLayoutItem)]
+    _i3 = int(P['index'])
+    if not (0 <= _i3 < len(_all3)) or not isinstance(_all3[_i3], QgsLayoutItemLegend):
+        _where = [n for n, it in enumerate(_all3) if isinstance(it, QgsLayoutItemLegend)]
+        raise IndexError('index %d is not a legend; the legends are at %s (or pass uuid)' % (_i3, _where))
+    lg = _all3[_i3]
+else:
+    lg = lgs[0]
 op = P.get('op') or 'style'
 if op == 'style':
     f = QFont(P.get('family') or 'Microsoft YaHei')
@@ -1633,7 +1704,11 @@ if op == 'style':
 elif op == 'columns':
     lg.setColumnCount(int(P.get('columns') or 1))
 elif op == 'text':
-    target = P.get('layer'); txt = P.get('text') or ''
+    txt = P.get('text') or ''
+    target = P.get('layer') or ((P.get('layers') or [None])[0])
+    if not target:
+        raise ValueError('op=text needs layer: the legend row to rename '
+                         '(action=info lists the rows)')
     node = None
     for ch in lg.model().rootGroup().children():
         if ch.name() == target:
@@ -1733,7 +1808,7 @@ if _lay is not None:
     if _le.width() > 0 or _le.height() > 0:
         _e = _le
 if _e is None:
-    raise RuntimeError('project has no layer extent to render')
+    raise RuntimeError('project has no layer extent to render: load a layer first, or pass extent=[xmin,ymin,xmax,ymax] (or xmin..ymax) to frame a fixed box - qgis_layer action=list shows what is loaded')
 if None not in (P.get('xmin'), P.get('ymin'), P.get('xmax'), P.get('ymax')):
     _e = QgsRectangle(float(P['xmin']), float(P['ymin']), float(P['xmax']), float(P['ymax']))
     _crs = QgsCoordinateReferenceSystem(P['crs']) if P.get('crs') else prj.crs()
@@ -1756,6 +1831,7 @@ result = {'width': w, 'height': h, 'size_bytes': os.path.getsize(path),
           'image_path': _publish(path, 'png'),
           'hint': '使用 read_image 工具查看该图片路径'}`,
   set_extent: `
+_require_gui('set_extent')
 canvas = list(iface.mapCanvases())[0] if iface is not None else None
 if canvas is None:
     raise RuntimeError('no map canvas: needs a GUI session')
@@ -1766,6 +1842,7 @@ rect = xf.transformBoundingBox(rect)
 canvas.setExtent(rect); canvas.refresh()
 result = {'extent': [round(v, 1) for v in (rect.xMinimum(), rect.yMinimum(), rect.xMaximum(), rect.yMaximum())]}`,
   zoom_to_layer: `
+_require_gui('zoom_to_layer')
 canvas = list(iface.mapCanvases())[0] if iface is not None else None
 if canvas is None:
     raise RuntimeError('no map canvas: needs a GUI session')
@@ -1774,6 +1851,7 @@ xf = QgsCoordinateTransform(l.crs(), canvas.mapSettings().destinationCrs(), prj)
 canvas.setExtent(xf.transformBoundingBox(l.extent())); canvas.refresh()
 result = {'layer': l.name()}`,
   screenshot: `
+_require_gui('screenshot')
 canvas = list(iface.mapCanvases())[0] if iface is not None else None
 target = P.get('target') or 'canvas'
 if target == 'mainwindow':
@@ -2061,6 +2139,9 @@ for l in prj.mapLayers().values():
         break
 if rl is None:
     raise ValueError('raster not found: ' + str(rname))
+if not P.get('layer'):
+    raise ValueError('zonal_stats needs layer: the vector layer that receives the stats '
+                     '(action=list shows them)')
 vl = L(P['layer'])
 from qgis.analysis import QgsZonalStatistics
 prefix = P.get('prefix') or 'z_'
@@ -2093,7 +2174,18 @@ from qgis import processing
 rname = P.get('raster')
 base = P.get('output') or (rname + '_reclass')
 out_path = os.path.join(_OUT, base + '.tif')
-params = {'TABLE': P.get('table') or [], 'RANGE_BOUNDARIES': int(P.get('range_boundaries') or 0),
+_tbl = P.get('table') or []
+if _tbl and isinstance(_tbl[0], (list, tuple)):
+    _flat = []
+    for _row in _tbl:
+        if len(_row) != 3:
+            raise ValueError('reclassify rows are [from, to, value]; got %s' % (list(_row),))
+        _flat.extend(_row)
+    _tbl = _flat
+if len(_tbl) % 3:
+    raise ValueError('reclassify needs triples [from, to, value]; %d numbers do not divide by 3'
+                     % len(_tbl))
+params = {'TABLE': _tbl, 'RANGE_BOUNDARIES': int(P.get('range_boundaries') or 0),
           'NODATA': P.get('nodata') if P.get('nodata') is not None else -9999, 'OUTPUT': out_path}
 params = {k: v for k, v in params.items() if v not in (None, [])}
 params['INPUT_RASTER'] = rname
@@ -2961,6 +3053,7 @@ export function registerConsolidatedTools(deps) {
         ymax: { type: 'number' },
         crs: { type: 'string', description: 'extent CRS (default: project)' },
         layers: { type: 'array', items: { type: 'string' } },
+        layer: { type: 'string', description: 'legend_edit text: the legend row to rename' },
         text: { type: 'string' },
         size: { type: 'number' },
         bold: { type: 'boolean' },
@@ -3003,6 +3096,7 @@ export function registerConsolidatedTools(deps) {
         algorithm: { type: 'string' },
         params: { type: 'object', additionalProperties: true, description: 'see action=help' },
         raster: { type: 'string' },
+        layer: { type: 'string', description: 'zonal_stats: vector layer that receives the stats' },
         band: { type: 'integer' },
         prefix: { type: 'string' },
         table: { type: 'array', items: { type: 'number' } },

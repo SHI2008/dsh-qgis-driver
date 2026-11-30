@@ -176,6 +176,15 @@ function checkBundle() {
   const said = `${run.stdout || ''}${run.stderr || ''}`.trim();
   if (run.status !== 0) throw new Error(`lint-js rejected the bundle:\n${said}`);
   console.log(`bundle checks passed: ${said.split('\n').pop()}`);
+  // The index names what is installable, so it lags the manifest between a bump and
+  // the npm publish. That is correct, but silent drift is how a suite goes red later.
+  const indexFile = join(root, 'docs', 'market', 'index.json');
+  if (existsSync(indexFile)) {
+    const listed = JSON.parse(readFileSync(indexFile, 'utf8'))?.plugins?.[0]?.versions?.[0]?.version;
+    if (listed && listed !== bundleVersion) {
+      console.log(`market index lists ${listed}, this bundle is ${bundleVersion}: rerun scripts/market-index.mjs after npm publish`);
+    }
+  }
 }
 
 const pluginZip = join(dist, `dsh_qgis_driver-${pluginVersion}.zip`);
