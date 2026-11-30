@@ -12,7 +12,7 @@ import { posix, dirname } from 'node:path'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 
 const PRELUDE = `
-import json, os, shutil, tempfile, time, secrets, base64
+import json, os, shutil, sys, tempfile, time, secrets, base64
 from qgis.core import (QgsProject, QgsVectorLayer, QgsRasterLayer, QgsWkbTypes,
     QgsSingleBandPseudoColorRenderer, QgsSingleBandGrayRenderer, QgsMultiBandColorRenderer,
     QgsColorRampShader, QgsRasterShader, QgsRasterBandStats, QgsContrastEnhancement,
@@ -90,6 +90,155 @@ def _ext_of(it):
         return None
     return [round(e.xMinimum(), 4), round(e.yMinimum(), 4),
             round(e.xMaximum(), 4), round(e.yMaximum(), 4)]
+
+
+def _text_format(font, color=None, base=None):
+    """Keep the item's own format and swap only the font (and colour)."""
+    tf = base if base is not None else QgsTextFormat()
+    if font is not None:
+        tf.setFont(font)
+    if color is not None:
+        tf.setColor(color if isinstance(color, QColor) else QColor(color))
+    return tf
+
+
+def _label_text(t, font, color=None):
+    """QgsLayoutItemLabel.setFont/setFontColor are deprecated since 3.40."""
+    try:
+        t.setTextFormat(_text_format(font, color, t.textFormat()))
+        return
+    except (AttributeError, TypeError):
+        pass
+    t.setFont(font)
+    if color is not None:
+        t.setFontColor(color if isinstance(color, QColor) else QColor(color))
+
+
+def _scalebar_text(sb, font):
+    """QgsLayoutItemScaleBar.setFont is deprecated since 3.40."""
+    try:
+        sb.setTextFormat(_text_format(font, None, sb.textFormat()))
+        return
+    except (AttributeError, TypeError):
+        pass
+    sb.setFont(font)
+
+
+def _legend_text(lg, style, font):
+    """QgsLayoutItemLegend.setStyleFont is deprecated since 3.40: go through style()."""
+    try:
+        st = lg.style(style)
+        st.setTextFormat(_text_format(font, None, st.textFormat()))
+        return
+    except (AttributeError, TypeError):
+        pass
+    lg.setStyleFont(style, font)
+
+
+def _grid_text(grid, font, color):
+    """QgsLayoutItemMapGrid.setAnnotationFont{,Color} are deprecated since 3.40."""
+    try:
+        grid.setAnnotationTextFormat(_text_format(font, color, grid.annotationTextFormat()))
+        return
+    except (AttributeError, TypeError):
+        pass
+    grid.setAnnotationFont(font)
+    grid.setAnnotationFontColor(color)
+
+
+def _legend_sync(lg, follow_project):
+    """setAutoUpdateModel is deprecated since 4.0; the sync mode says the same thing."""
+    mode = getattr(Qgis, 'LegendSyncMode', None)
+    if mode is not None:
+        try:
+            lg.setSyncMode(mode.AllProjectLayers if follow_project else mode.Manual)
+            return
+        except (AttributeError, TypeError):
+            pass
+    lg.setAutoUpdateModel(follow_project)
+
+
+def _band_stats(prov, band, flags):
+    """bandStatistics(int) is deprecated since 3.40; we pass the enum, but 4.4 still warns
+    from inside the provider, so the warning is muted for this one call."""
+    enum = getattr(Qgis, 'RasterBandStatistic', None)
+    want = None
+    if enum is not None:
+        try:
+            if int(flags) & int(QgsRasterBandStats.Min):
+                want = enum.Min
+            if int(flags) & int(QgsRasterBandStats.Max):
+                want = enum.Max if want is None else want | enum.Max
+        except (AttributeError, TypeError, ValueError):
+            want = None
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', DeprecationWarning)
+        return prov.bandStatistics(band, want if want is not None else flags)
+
+
+def _quiet_png_noise():
+    """QGIS opens the target PNG for update while exporting a layout; GDAL 3.11 calls that
+    an error even though the file is written correctly. Hide only that one message."""
+    try:
+        from osgeo import gdal
+    except ImportError:
+        return None
+
+    def handler(err_class, err_no, err_msg):
+        text = err_msg.decode('utf-8', 'replace') if isinstance(err_msg, bytes) else str(err_msg)
+        if err_no == 6 and 'does not support update access' in text:
+            return
+        sys.stderr.write(text)
+
+    gdal.PushErrorHandler(handler)
+    return gdal
+
+
+def _quiet_call(fn):
+    """Run an exporter call with the PNG-update message muted, then put GDAL back."""
+    gdal = _quiet_png_noise()
+    try:
+        return fn()
+    finally:
+        if gdal is not None:
+            try:
+                gdal.PopErrorHandler()
+            except (AttributeError, TypeError):
+                pass
+
+
+def _alg_suggest(want):
+    """'native:heatmap' -> the ids it probably meant, so a typo costs one retry."""
+    try:
+        import difflib
+        ids = sorted(a.id() for a in QgsApplication.processingRegistry().algorithms())
+    except Exception:
+        return ''
+    low = str(want or '').strip().lower()
+    if not low:
+        return ''
+    stem = low.split(':')[-1]
+    ranked = []
+    for i in ids:
+        il = i.lower()
+        it = il.split(':')[-1]
+        if it.startswith(stem) or il.startswith(low):
+            # A longer id that starts with the stem is what the caller meant.
+            ranked.append((1.0 - abs(len(it) - len(stem)) / float(max(len(it), len(stem), 1)), i))
+        elif stem and stem in it:
+            ranked.append((0.8 - (len(it) - len(stem)) / 400.0, i))
+    if not ranked:
+        near = difflib.get_close_matches(low, [i.lower() for i in ids], n=3, cutoff=0.75)
+        if not near:
+            return ' - no algorithm id is close to it; action=list keyword=%s shows what exists' % stem
+        return ' - did you mean %s? action=list keyword=%s shows what exists' % (
+            ', '.join(near), stem)
+    ranked.sort(key=lambda h: (-h[0], h[1]))
+    return ' - did you mean %s? action=list keyword=%s shows what exists' % (
+        ', '.join([i for _, i in ranked[:3]]), stem)
+
+
 def _snap_state():
     """The part of the project a structure undo can put back: layers, layouts, items."""
     layers = {}
@@ -311,7 +460,7 @@ if isinstance(l, QgsVectorLayer):
 else:
     d.update({'type': 'raster', 'bands': l.bandCount(), 'width': l.width(), 'height': l.height(),
               'cell_size': [round(l.rasterUnitsPerPixelX(), 6), round(l.rasterUnitsPerPixelY(), 6)]})
-    st = l.dataProvider().bandStatistics(1)
+    st = _band_stats(l.dataProvider(), 1, QgsRasterBandStats.Min | QgsRasterBandStats.Max)
     d['band1_stats'] = {'min': round(st.minimumValue, 3), 'max': round(st.maximumValue, 3),
                         'mean': round(st.mean, 3)}
 result = d`,
@@ -721,7 +870,7 @@ elif mode == 'gray':
     renderer.setContrastEnhancement(ce)
     info['band'] = band
 else:
-    stats = prov.bandStatistics(band, QgsRasterBandStats.Min | QgsRasterBandStats.Max)
+    stats = _band_stats(prov, band, QgsRasterBandStats.Min | QgsRasterBandStats.Max)
     lo, hi = float(stats.minimumValue), float(stats.maximumValue)
     if not hi > lo:
         raise ValueError('band %d has no value range (min %s, max %s) - pick another band'
@@ -1096,9 +1245,9 @@ elif kind == 'legend':
         lg.setLegendFilterByMapEnabled(True)
     root = lg.model().rootGroup()
     fam = P.get('family') or 'Microsoft YaHei'
-    lg.setStyleFont(QgsLegendStyle.Style.Title, QFont(fam, 10))
-    lg.setStyleFont(QgsLegendStyle.Style.Subgroup, QFont(fam, 8))
-    lg.setStyleFont(QgsLegendStyle.Style.SymbolLabel, QFont(fam, 8))
+    _legend_text(lg, QgsLegendStyle.Style.Title, QFont(fam, 10))
+    _legend_text(lg, QgsLegendStyle.Style.Subgroup, QFont(fam, 8))
+    _legend_text(lg, QgsLegendStyle.Style.SymbolLabel, QFont(fam, 8))
     lg.updateLegend()
     lg.setTitle(_legend_title)
     if h is None:
@@ -1140,7 +1289,7 @@ elif kind == 'scalebar':
     sb.setUnitLabel(P.get('unit') or 'km')
     sb.setNumberOfSegments(int(P.get('segments') or 2))
     sb.setUnitsPerSegment(float(P.get('units_per_segment') or 50))
-    sb.setFont(QFont(P.get('family') or 'Microsoft YaHei', 8))
+    _scalebar_text(sb, QFont(P.get('family') or 'Microsoft YaHei', 8))
     lay.addLayoutItem(sb)
     sb.attemptMove(QgsLayoutPoint(x, y, MM()))
     # A scale bar's width follows the map scale, so a coarse units_per_segment can push it
@@ -1189,8 +1338,7 @@ elif kind == 'text':
     f = QFont(P.get('family') or 'Microsoft YaHei')
     f.setPointSizeF(float(P.get('size') or 10))
     f.setBold(bool(P.get('bold')))
-    t.setFont(f)
-    t.setFontColor(QColor(P.get('color') or '#2E2A24'))
+    _label_text(t, f, P.get('color') or '#2E2A24')
     lay.addLayoutItem(t)
     al = str(P.get('align') or 'left').lower()
     if w is not None:
@@ -1259,8 +1407,7 @@ elif kind == 'graticule':
     if P.get('labels', True):
         f = QFont(P.get('family') or 'Microsoft YaHei')
         f.setPointSizeF(float(P.get('label_size') or 7))
-        g.setAnnotationFont(f)
-        g.setAnnotationFontColor(col)
+        _grid_text(g, f, col)
         try:
             g.setAnnotationFormat(QgsLayoutItemMapGrid.DegreeMinute)
         except Exception:
@@ -1290,8 +1437,7 @@ elif kind == 'table':
             f = QFont(fam)
             f.setPointSizeF(fs)
             f.setBold(bool(P.get('bold')) or (ri == 0 and bool(P.get('header'))))
-            t.setFont(f)
-            t.setFontColor(col)
+            _label_text(t, f, col)
             lay.addLayoutItem(t)
             t.attemptMove(QgsLayoutPoint(cx, y + ri * rh, MM()))
             t.attemptResize(QgsLayoutSize(cw, rh, MM()))
@@ -1400,13 +1546,13 @@ def _export_one(_fmt):
             os.close(fd)
             os.remove(path)
         st = QgsLayoutExporter.PdfExportSettings()
-        r = QgsLayoutExporter(lay).exportToPdf(path, st)
+        r = _quiet_call(lambda: QgsLayoutExporter(lay).exportToPdf(path, st))
         if r != 0 or not os.path.exists(path):
             raise RuntimeError('layout pdf export failed (result %s)' % r)
         fd2, png = tempfile.mkstemp(suffix='.png'); os.close(fd2); os.remove(png)
         st2 = QgsLayoutExporter.ImageExportSettings()
         st2.dpi = int(P.get('dpi') or 300)
-        r2 = QgsLayoutExporter(lay).exportToImage(png, st2)
+        r2 = _quiet_call(lambda: QgsLayoutExporter(lay).exportToImage(png, st2))
         return {'format': 'pdf', 'result': r, 'size_bytes': os.path.getsize(path),
                 'file_path': path if P.get('path') else _publish(path, 'pdf'),
                 'image_path': _publish(png, 'png') if r2 == 0 and os.path.exists(png) else None,
@@ -1415,7 +1561,7 @@ def _export_one(_fmt):
     st.dpi = int(P.get('dpi') or 300)
     fd, path = tempfile.mkstemp(suffix='.png'); os.close(fd)
     os.remove(path)
-    r = QgsLayoutExporter(lay).exportToImage(path, st)
+    r = _quiet_call(lambda: QgsLayoutExporter(lay).exportToImage(path, st))
     if r != 0 or not os.path.exists(path):
         raise RuntimeError('layout export failed (result %s)' % r)
     return {'format': 'png', 'result': r, 'size_bytes': os.path.getsize(path),
@@ -1455,18 +1601,18 @@ for _it in lay.items():
 lay.refresh()
 os.remove(path)
 if st is None:
-    r = QgsLayoutExporter(lay).exportToPdf(path, QgsLayoutExporter.PdfExportSettings())
+    r = _quiet_call(lambda: QgsLayoutExporter(lay).exportToPdf(path, QgsLayoutExporter.PdfExportSettings()))
     fd2, png = tempfile.mkstemp(suffix='.png'); os.close(fd2); os.remove(png)
     st2 = QgsLayoutExporter.ImageExportSettings()
     st2.dpi = int(P.get('dpi') or 200)
-    r2 = QgsLayoutExporter(lay).exportToImage(png, st2)
+    r2 = _quiet_call(lambda: QgsLayoutExporter(lay).exportToImage(png, st2))
     result = {'format': 'pdf', 'pages': n, 'result': r, 'size_bytes': os.path.getsize(path),
               'file_path': _publish(path, 'pdf'),
               'image_path': _publish(png, 'png') if r2 == 0 and os.path.exists(png) else None,
               'hint': 'image_path 是 PNG 预览（用 read_image 看）；file_path 是交付用 PDF'}
 else:
     st.dpi = int(P.get('dpi') or 300)
-    r = QgsLayoutExporter(lay).exportToImage(path, st)
+    r = _quiet_call(lambda: QgsLayoutExporter(lay).exportToImage(path, st))
     result = {'format': 'png', 'pages': n, 'result': r, 'size_bytes': os.path.getsize(path),
               'image_path': _publish(path, 'png'),
               'hint': '使用 read_image 工具查看该图片路径'}`,
@@ -1481,9 +1627,9 @@ if op == 'style':
     f = QFont(P.get('family') or 'Microsoft YaHei')
     if P.get('size'):
         f.setPointSize(int(P['size']))
-    lg.setStyleFont(QgsLegendStyle.Style.Title, f)
-    lg.setStyleFont(QgsLegendStyle.Style.Subgroup, f)
-    lg.setStyleFont(QgsLegendStyle.Style.SymbolLabel, f)
+    _legend_text(lg, QgsLegendStyle.Style.Title, f)
+    _legend_text(lg, QgsLegendStyle.Style.Subgroup, f)
+    _legend_text(lg, QgsLegendStyle.Style.SymbolLabel, f)
 elif op == 'columns':
     lg.setColumnCount(int(P.get('columns') or 1))
 elif op == 'text':
@@ -1497,21 +1643,19 @@ elif op == 'text':
         raise ValueError('legend has no layer named ' + str(target))
     node.setName(txt)
 elif op == 'remove':
-    target = P.get('layer')
+    targets = P.get('layers') or []
+    # Manual sync first: while the model follows the project its root is the project's
+    # own tree, so a removal here would delete the layer instead of the legend row.
+    _legend_sync(lg, False)
     root = lg.model().rootGroup()
-    # Detach before editing: the live root belongs to the project, so removing from it
-    # would remove the layer from the project instead of from the legend.
-    lg.setAutoUpdateModel(False)
-    _kept = QgsLayerTreeGroup()
     for ch in list(root.children()):
-        if ch.name() != target:
-            _kept.addChildNode(ch.clone())
-    lg.model().setRootGroup(_kept)
+        if not targets or ch.name() in targets:
+            root.removeChildNode(ch)
 elif op == 'title':
     lg.setTitle(P.get('title') or '')
 else:
     raise ValueError('unknown op: ' + str(op))
-lg.setAutoUpdateModel(False)
+_legend_sync(lg, False)
 lg.updateLegend()
 lay.refresh()
 result = {'layout': lay.name(), 'op': op,
@@ -1682,7 +1826,7 @@ result = {'count': len(algs), 'total': total, 'truncated': total > len(algs),
 reg = QgsApplication.processingRegistry()
 alg = reg.algorithmById(P['algorithm'])
 if alg is None:
-    raise ValueError('algorithm not found: ' + P['algorithm'])
+    raise ValueError('algorithm not found: ' + P['algorithm'] + _alg_suggest(P['algorithm']))
 params = []
 for p in alg.parameterDefinitions():
     row = {'name': p.name(), 'type': p.type(), 'optional': bool(p.flags() & 8),
@@ -1733,7 +1877,7 @@ if ad is None:
         pass
     ad = reg.algorithmById(alg)
 if ad is None:
-    raise ValueError('algorithm not found: ' + alg)
+    raise ValueError('algorithm not found: ' + alg + _alg_suggest(alg))
 mapped = {}
 for k, v in params.items():
     if isinstance(v, str) and prj.mapLayersByName(v):

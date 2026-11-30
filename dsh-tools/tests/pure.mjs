@@ -224,6 +224,14 @@ await ok('a feature query says whether it truncated', () => {
   assert.match(src, /'total': int\(l\.featureCount\(\)\) if not expr else None, 'rows': rows/)
 })
 
+await ok('a misspelled algorithm names the id it probably meant', () => {
+  // difflib over the whole id list ranked unrelated ids first ('native:heatmap'
+  // suggested setmvalue), so prefix hits are ranked ahead of edit distance.
+  const src = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
+  assert.match(src, /if it\.startswith\(stem\) or il\.startswith\(low\):/)
+  assert.match(src, /no algorithm id is close to it; action=list keyword=%s shows what exists/)
+})
+
 await ok('asText keeps strings and emits compact json', () => {
   assert.equal(asText('plain'), 'plain')
   assert.equal(asText({ a: 1 }), '{"a":1}')
@@ -409,9 +417,15 @@ await ok('update_item needs an index or a uuid, not both-in-name-only', () => {
 // by a probe that then saw an empty project). Keep the destructive call out of the source.
 await ok('the legend never edits the live layer-tree root', () => {
   const src = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
-  assert.equal(/removeChildNode\(/.test(src), false,
-               'editing the live root removes the project layers — filter by the map instead')
-  assert.equal(/setLegendFilterByMapEnabled\(True\)/.test(src), true)
+  // Detaching first (sync mode manual) makes the model's own tree, so a removal
+  // there only edits the legend. Without it the same call deleted project layers.
+  const branch = src.slice(src.indexOf("elif op == 'remove':"), src.indexOf("elif op == 'title':"))
+  assert.match(branch, /_legend_sync\(lg, False\)/, 'detach before touching the tree')
+  assert.match(branch, /root\.removeChildNode\(ch\)/, 'then drop the row from the detached tree')
+  assert.ok(branch.indexOf('_legend_sync(lg, False)') < branch.indexOf('root.removeChildNode(ch)'),
+            'the detach has to come first')
+  assert.equal(/setRootGroup\(/.test(src), false, 'replacing the root raised a type error in 4.4')
+  assert.match(src, /setLegendFilterByMapEnabled\(True\)/)
 })
 
 // The docked composer clips absolutely positioned overlays, and this loader offers no
