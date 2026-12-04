@@ -18,6 +18,26 @@ Raw numbers behind the first two were taken by driving `/api/cmd` directly
 (python, N=20): `status` 65.1 ms, `acquire+status+release` 194.3 ms, then the
 same after the change: 7.7 ms and 6.7 ms.
 
+## Under load (2026-12-04, `stress_qgis.py`)
+
+Straight at the plugin endpoints (not through the tool layer), one QGIS 4.4.0
+instance on this laptop:
+
+| scenario | shape | errors | result |
+| --- | --- | --- | --- |
+| `S1` sequential status | 300 × `POST /api/cmd {"type":"status"}` | 0 | p50 **8.5 ms**, p95 31.1, max 93.6 |
+| `S2` parallel pyeval | 12 threads × 25 calls | 0 | **210.9 rps**, p50 33.0 ms, max 539.9 |
+| `S3` big layer | 50 000 points into a memory layer | 0 | built; then 1 000-row reads p50 5.8 ms |
+| `S4` layout export | 10 layouts × PNG 96 dpi | 0 | p50 **81.9 ms**, max 152.2 |
+| `S5` shard pool | 16 × 0.4 s across 8 workers | 0 | every shard `done` |
+| `S6` failing calls | 100 bad snippets + 2 over-budget | 0 | instance healthy afterwards |
+| `S7` write lease | acquire → busy → release → acquire | 0 | `ok/held/owner/ttl_s` all correct |
+
+The lesson was not "it is slow" — the instance held 210 rps of Python with the
+main thread free. Everything found under load was a contract defect: a batch
+that half-applied, a `NameError` that killed every `add_item` except tables, a
+busy instance that got blacklisted into starting a second QGIS.
+
 ## Rejected, because the gain was not worth the risk
 
 - **Dropping the pre-call `/api/health` probe.** It costs 3.1 ms of a ~10 ms

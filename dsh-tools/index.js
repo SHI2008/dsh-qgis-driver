@@ -196,7 +196,8 @@ function findLocalLiveDir(startedAt = 0, requireGui = false) {
     // Reported alive, but an instance that stopped beating is not the one to talk to:
     // its commands.jsonl has no reader, so every call would sit until the timeout.
     if (reg.live_dir && heartbeatAge(reg.live_dir) > STALE_REGISTRY_S) {
-      try { fs.unlinkSync(p) } catch { /* ignore */ }
+      // Alive but not beating: usually a long main-thread algorithm, not a corpse.
+      // Leaving the registry in place lets a later call (or restart) still reach it.
       continue
     }
     if (requireGui && reg.gui !== true) continue
@@ -266,8 +267,11 @@ function restartInstance() {
       note = e && e.message ? e.message : String(e)
     }
   }
-  if (regPath) {
+  if (regPath && stopped) {
     try { fs.unlinkSync(regPath) } catch { /* the PID check skips it anyway */ }
+  } else if (regPath && note) {
+    // taskkill failed: keep the registry so the caller can retry or inspect the process
+    note = (note + ' (registry kept: the process is still registered)').slice(0, 240)
   }
   return {
     pid,
@@ -312,7 +316,7 @@ function restartInstance() {
       }
     } catch (e) {
       // 401 is a hard failure; timeout/refused/other → try the next candidate.
-      if (e instanceof Error && e.message.includes('凭证已过期')) throw e
+      if (e instanceof Error && (e.message.includes('凭证已过期') || e.message.includes('auth failed'))) throw e
       continue
     }
   }
@@ -507,9 +511,10 @@ function qgisEnv(root) {
   return env
 }
 
-/** Bundle repo root (parent of dsh-tools/). */
+/** Bundle repo root (parent of dsh-tools/), or '' when this is an installed copy. */
 function bundleRepoRoot() {
-  return path.resolve(fileURLToPath(new URL('.', import.meta.url)), '..')
+  const root = path.resolve(fileURLToPath(new URL('.', import.meta.url)), '..')
+  return fs.existsSync(path.join(root, 'qgis-plugin', 'metadata.txt')) ? root : ''
 }
 
 /**
@@ -518,21 +523,27 @@ function bundleRepoRoot() {
  * package straight from the repo).
  */
 function ensureProfilePlugin(root) {
-  const src = path.join(bundleRepoRoot(), 'qgis-plugin')
+  const repo = bundleRepoRoot()
+  if (!repo) return
+  const src = path.join(repo, 'qgis-plugin')
   if (!fs.existsSync(path.join(src, 'metadata.txt'))) return
   if (process.env.QGIS_LIVE_AUTOSTART_SYNC === '0') return
   const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
   const profile = path.join(appData, 'QGIS', 'QGIS4', 'profiles', 'default')
   const dst = path.join(profile, 'python', 'plugins', 'dsh_qgis_driver')
+  const staging = dst + '.incoming'
   try {
-    fs.rmSync(dst, { recursive: true, force: true })
+    fs.rmSync(staging, { recursive: true, force: true })
   } catch {
     /* ignore */
   }
   try {
-    fs.cpSync(src, dst, { recursive: true, filter: (p) => !/[\\/](\.git|__pycache__)([\\/]|$)/.test(p) })
+    fs.cpSync(src, staging, { recursive: true, filter: (p) => !/[\\/](\.git|__pycache__)([\\/]|$)/.test(p) })
+    fs.rmSync(dst, { recursive: true, force: true })
+    fs.renameSync(staging, dst)
   } catch {
-    /* the GUI launcher still works when a previous copy is present */
+    // The previous copy (if any) is still in place: the GUI launcher keeps working.
+    try { fs.rmSync(staging, { recursive: true, force: true }) } catch { /* ignore */ }
   }
   // QGIS 4 keeps enable-state in the profile INI, not the registry.
   const ini = path.join(profile, 'QGIS', 'QGIS4.ini')
@@ -577,8 +588,14 @@ function launchBuiltin(mode, manualRoot) {
   const env = qgisEnv(root)
   if (mode === 'headless') {
     const py = path.join(root, 'apps', 'Python312', 'python.exe')
-    const script = path.join(bundleRepoRoot(), 'dsh-tools', 'scripts', 'qgis-headless.py')
-    env.QGIS_LIVE_PLUGIN_ROOT = bundleRepoRoot()
+    // Works both from the checkout (dsh-tools/scripts next to a qgis-plugin/) and from an
+    // installed bundle, where this file already sits inside the package's dsh-tools/.
+    const here = path.dirname(fileURLToPath(import.meta.url))
+    const repo = bundleRepoRoot()
+    const script = repo
+      ? path.join(repo, 'dsh-tools', 'scripts', 'qgis-headless.py')
+      : path.join(here, 'scripts', 'qgis-headless.py')
+    if (repo) env.QGIS_LIVE_PLUGIN_ROOT = repo
     const logPath = autostartLogPath('headless')
     let out = 'ignore'
     try {
@@ -681,6 +698,18 @@ async function autostartQgis(auto, requireGui = false) {
     `${lastError ? `: ${lastError.message}` : ''}`)
 }
 
+/**
+ * Two tool calls that both find no instance would each spawn a QGIS process; the
+ * second one then loses the race and the machine ends up running two engines that
+ * fight over the same profile. One launch at a time, shared by everybody waiting.
+ */
+let autostartOnce = null
+async function autostartShared(auto, requireGui) {
+  if (autostartOnce) return autostartOnce
+  autostartOnce = autostartQgis(auto, requireGui).finally(() => { autostartOnce = null })
+  return autostartOnce
+}
+
 const FILE_CHANNEL_TIMEOUT_MS = 15000
 /**
  * Absolute ceiling for one file-channel call. The soft timeout above only
@@ -717,7 +746,9 @@ function tailIncludes(file, needle, maxBytes) {
 
 /** Map a REST route + JSON body onto the plugin's command object. */
 function routeToCommand(route, body) {
-  if (route === '/api/pyeval') return { type: 'pyeval', code: body?.code, timeout: body?.timeout }
+  if (route === '/api/pyeval') {
+    return { type: 'pyeval', code: body?.code, timeout: body?.timeout, lock: body?.lock }
+  }
   if (route === '/api/pyeval_async') return { type: 'pyeval_async', code: body?.code }
   if (route === '/api/pyeval_group') {
     return { type: 'pyeval_group', tasks: body?.tasks || [], max_workers: body?.max_workers }
@@ -754,7 +785,7 @@ async function invokeFileOnce(cmd, signal, target, timeoutMsOverride) {
   if (!liveDir) throw new Error('file channel: live_dir missing in registry')
   if (target.pid && !pidAlive(target.pid)) {
     try { badLiveDirs.add(liveDir) } catch { /* ignore */ }
-    throw new Error('QGIS instance is not running (restart QGIS)')
+    throw describeFailure('dead')
   }
   let token = target.token
   if (!token) {
@@ -766,6 +797,7 @@ async function invokeFileOnce(cmd, signal, target, timeoutMsOverride) {
   const resPath = path.join(liveDir, 'results.jsonl')
   let state = fileStates.get(liveDir)
   if (!state) {
+    if (fileStates.size >= 64) fileStates.delete(fileStates.keys().next().value)
     state = { offset: 0, buffer: '', ready: false }
     fileStates.set(liveDir, state)
   }
@@ -853,10 +885,12 @@ async function invokeFileOnce(cmd, signal, target, timeoutMsOverride) {
       if (obj.error) {
         throw new Error(tidyError(typeof obj.error === 'string' ? obj.error : JSON.stringify(obj.error)))
       }
+      badLiveDirs.delete(liveDir)
       return obj.result
     }
   }
-  badLiveDirs.add(liveDir)
+  // Deliberately not added to badLiveDirs: this instance is alive and beating, it is
+  // just busy. Blacklisting it here sent the next call to autostart a *second* QGIS.
   const grew = (() => { try { return fs.statSync(resPath).size - resultsSizeAtStart } catch { return -1 } })()
   const note = readHeartbeat(liveDir)
   const waited = Math.round((Date.now() - startedAt) / 1000)
@@ -1095,6 +1129,9 @@ function guardExecute(def) {
 }
 
 /** Call one endpoint and unwrap { result } / { error } over the target channel. */
+// Upper bound for one HTTP call when the caller gives no budget of its own.
+const DEFAULT_CALL_TIMEOUT_MS = Math.max(1000, Number(process.env.QGIS_LIVE_CALL_TIMEOUT_MS) || 180000)
+
 async function callQgis(route, method, body, signal, target, timeoutMs) {
   if (target && target.channel === 'file') {
     const cmd = routeToCommand(route, body)
@@ -1110,15 +1147,23 @@ async function callQgis(route, method, body, signal, target, timeoutMs) {
       throw e
     }
   }
+  // A hung instance must not hang the tool forever: HTTP had no ceiling at all,
+  // so a wedged main thread meant waiting until the user killed the session.
+  const budget = Number(timeoutMs) > 0 ? Number(timeoutMs) : DEFAULT_CALL_TIMEOUT_MS
+  const capped = AbortSignal.timeout(budget)
+  const combined = signal ? AbortSignal.any([signal, capped]) : capped
   let resp
   try {
     resp = await fetch(`${target.base}${route}`, {
       method,
       headers: { Authorization: `Bearer ${target.token}`, 'Content-Type': 'application/json' },
-      signal,
+      signal: combined,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
   } catch (e) {
+    if (capped.aborted && !(signal?.aborted)) {
+      throw describeFailure('timeout', { seconds: Math.round(budget / 1000) })
+    }
     if (signal?.aborted) throw describeFailure('aborted')
     throw describeFailure('network', { base: target.base })
   }
@@ -1129,6 +1174,7 @@ async function callQgis(route, method, body, signal, target, timeoutMs) {
   if (data.error) {
     throw new Error(tidyError(typeof data.error === 'string' ? data.error : JSON.stringify(data.error)))
   }
+  badLiveDirs.delete(target.liveDir)
   return data.result
 }
 
@@ -1481,7 +1527,7 @@ export function apply(ctx, config = {}) {
     } catch (localError) {
       const auto = resolveAutostart(config, requireGui)
       if (!auto) throw localError
-      return await autostartQgis(auto, requireGui)
+      return await autostartShared(auto, requireGui)
     }
   }
 

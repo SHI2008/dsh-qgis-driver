@@ -24,23 +24,31 @@ from qgis.core import (QgsProject, QgsVectorLayer, QgsRasterLayer, QgsWkbTypes,
     QgsTextFormat, QgsVectorLayerSimpleLabeling, QgsTextBufferSettings, QgsLegendStyle,
     QgsCategorizedSymbolRenderer, QgsGraduatedSymbolRenderer, QgsRendererRange, QgsRuleBasedRenderer,
     QgsRendererCategory, QgsRectangle, QgsMapSettings, QgsMapRendererCustomPainterJob, QgsPointXY, Qgis,
-    QgsLayerTreeGroup)
+    QgsLayerTreeGroup, QgsLayoutItemPage)
 from qgis.PyQt.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter
 from qgis.PyQt.QtCore import QSize, Qt
 prj = QgsProject.instance()
 P = json.loads(__PARAMS__)
 def _extent_arg(P):
-    """[xmin,ymin,xmax,ymax] or the four scalars -> a QgsRectangle (or None)."""
+    """[xmin,ymin,xmax,ymax] or the four scalars -> a QgsRectangle (or None).
+
+    A malformed or reversed box is an error, not a silent blank map: QGIS turns a
+    negative-width rectangle into an empty one and then renders nothing.
+    """
     e = P.get('extent')
+    rect = None
     if isinstance(e, (list, tuple)) and len(e) == 4:
         try:
-            return QgsRectangle(float(e[0]), float(e[1]), float(e[2]), float(e[3]))
+            rect = QgsRectangle(float(e[0]), float(e[1]), float(e[2]), float(e[3]))
         except (TypeError, ValueError):
-            return None
-    if None not in (P.get('xmin'), P.get('ymin'), P.get('xmax'), P.get('ymax')):
-        return QgsRectangle(float(P['xmin']), float(P['ymin']),
+            raise ValueError('extent needs four numbers [xmin,ymin,xmax,ymax]; got ' + repr(e))
+    elif None not in (P.get('xmin'), P.get('ymin'), P.get('xmax'), P.get('ymax')):
+        rect = QgsRectangle(float(P['xmin']), float(P['ymin']),
                             float(P['xmax']), float(P['ymax']))
-    return None
+    if rect is not None and (rect.xMinimum() >= rect.xMaximum() or rect.yMinimum() >= rect.yMaximum()):
+        raise ValueError('extent needs xmin < xmax and ymin < ymax; got [%g,%g,%g,%g]'
+                         % (rect.xMinimum(), rect.yMinimum(), rect.xMaximum(), rect.yMaximum()))
+    return rect
 
 
 def _lim(key='limit', dflt=200, cap=1000):
@@ -51,36 +59,131 @@ def _lim(key='limit', dflt=200, cap=1000):
         n = dflt
     return max(1, min(n, cap))
 def _prj_extent():
+    """Union of the layer extents, in the project CRS.
+
+    Each layer reports its extent in its own CRS, so a 4326 project with a 3857
+    layer would otherwise mix degrees with metres; and a zero width or height is
+    enough to make a rectangle empty in QGIS 4, so the pad is per axis.
+    """
     ext = None
+    pcrs = prj.crs()
+    pad = 0.01 if pcrs.isValid() and pcrs.isGeographic() else 100.0
     for lyr in prj.mapLayers().values():
         try:
             e = lyr.extent()
         except Exception:
             continue
-        if e is None or e.xMinimum() != e.xMinimum():
+        if e is None or e.xMinimum() != e.xMinimum() or e.yMinimum() != e.yMinimum():
             continue
-        if e.width() <= 0 and e.height() <= 0:
-            # A single point (or a vertical/horizontal line) has a zero-area
-            # extent; pad it so the map still renders something visible.
-            pad = 0.01 if prj.crs().isGeographic() else 100.0
-            e = QgsRectangle(e.xMinimum() - pad, e.yMinimum() - pad,
-                             e.xMaximum() + pad, e.yMaximum() + pad)
+        try:
+            lcrs = lyr.crs()
+            if lcrs.isValid() and pcrs.isValid() and lcrs != pcrs:
+                e = QgsCoordinateTransform(lcrs, pcrs, prj).transformBoundingBox(e)
+        except Exception:
+            pass
+        if e is None or e.isEmpty():
+            continue
+        if e.width() <= 0:
+            e.setXMinimum(e.xMinimum() - pad)
+            e.setXMaximum(e.xMaximum() + pad)
+        if e.height() <= 0:
+            e.setYMinimum(e.yMinimum() - pad)
+            e.setYMaximum(e.yMaximum() + pad)
         if ext is None:
             ext = QgsRectangle(e)
         else:
             ext.combineExtentWith(e)
     return None if ext is None or ext.isEmpty() else ext
+def _is_page(it):
+    """The sheet is a layout item in the scene, but it is not content."""
+    return isinstance(it, QgsLayoutItemPage)
 def _item_uuid(it):
-    """Page items are plain graphics rects without a uuid - skip them."""
+    """Plain graphics rects have no uuid - skip them, and the sheet too."""
+    if _is_page(it):
+        return None
     try:
         return it.uuid()
     except AttributeError:
         return None
+def _num(v, nd=2):
+    """NaN and infinity break JSON: report them as null instead."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if f != f or f in (float('inf'), float('-inf')):
+        return None
+    return round(f, nd)
+def _crs_name(o):
+    try:
+        return o.crs().authid() or o.crs().description() or None
+    except Exception:
+        return None
+def _layer_kind(l):
+    """QGIS 4 also has mesh, point-cloud and tile layers - do not call them raster."""
+    if isinstance(l, QgsVectorLayer):
+        return 'vector'
+    if isinstance(l, QgsRasterLayer):
+        return 'raster'
+    return l.__class__.__name__.replace('Qgs', '').replace('Layer', '').lower() or 'other'
+def _safe_name(name):
+    """A layer name is user text; it must not become a path or a traversal."""
+    out = ''.join('_' if c in '\\/:*?\"<>|' else c for c in str(name or 'layer'))
+    out = out.strip(' .') or 'layer'
+    return out[:120]
+def _tagged(path, tag):
+    """One path for two formats must not mean one file overwrites the other."""
+    if not tag:
+        return path
+    _b, _x = os.path.splitext(path)
+    # The extension has to match the bytes: a PDF written into "sheet.png" is a trap.
+    return _b + '-' + str(tag) + '.' + str(tag)
 def _rect_of(it):
-    """rect() ignores where the item sits; pos() is that position in mm."""
-    p = it.pos()
+    """positionWithUnits() is what attemptMove() writes back; pos() is not.
+
+    For an item whose reference point is Middle, pos() is the top-left offset and
+    feeding it back into attemptMove() moves the item by (-w/2,-h/2).
+    """
+    try:
+        q = it.positionWithUnits()
+        x, y = q.x(), q.y()
+    except (AttributeError, TypeError):
+        q = it.pos()
+        x, y = q.x(), q.y()
     r = it.rect()
-    return [round(p.x(), 2), round(p.y(), 2), round(r.width(), 2), round(r.height(), 2)]
+    return [round(x, 2), round(y, 2), round(r.width(), 2), round(r.height(), 2)]
+def _write_vector(l, driver, path):
+    """Write a layer without destroying what is already at path on failure.
+
+    A GeoPackage may hold other layers, so the old code's unconditional
+    os.remove(path) could delete them before a write that then failed.
+    """
+    from qgis.core import QgsVectorFileWriter
+    # Absolute: a relative path used to hand mkstemp a system-temp dir and then
+    # os.replace across volumes, which fails with EXDEV on Windows.
+    path = os.path.abspath(path)
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+    if os.path.isdir(path):
+        raise ValueError('path is a directory: ' + path)
+    target = path
+    if driver != 'ESRI Shapefile':
+        fd, target = tempfile.mkstemp(suffix=os.path.splitext(path)[1], dir=d or None)
+        os.close(fd)
+        os.remove(target)
+    opts = QgsVectorFileWriter.SaveVectorOptions()
+    opts.driverName = driver
+    opts.fileEncoding = 'UTF-8'
+    opts.actionOnExistingFile = QgsVectorFileWriter.CreateOrOverwriteFile
+    ret = QgsVectorFileWriter.writeAsVectorFormatV3(l, target, prj.transformContext(), opts)
+    if int(ret[0]) != 0:
+        if target != path and os.path.exists(target):
+            os.remove(target)
+        raise ValueError('write failed: ' + str(ret))
+    if target != path:
+        os.replace(target, path)
+    return os.path.getsize(path)
 def _ext_of(it):
     """An untouched map frame reports the double maximum, which is not an extent."""
     if not isinstance(it, QgsLayoutItemMap):
@@ -125,11 +228,22 @@ def _scalebar_text(sb, font):
 
 
 def _legend_text(lg, style, font):
-    """QgsLayoutItemLegend.setStyleFont is deprecated since 3.40: go through style()."""
+    """Set a legend component's font, without trusting style() to be a live handle.
+
+    style() hands back a copy, so mutating it changed nothing and the deprecated
+    fallback below was never reached. Apply the copy through setStyle() when that
+    exists, then read the font back and fall back to setStyleFont() if it did not take.
+    """
+    want = None
     try:
         st = lg.style(style)
         st.setTextFormat(_text_format(font, None, st.textFormat()))
-        return
+        setter = getattr(lg, 'setStyle', None)
+        if setter is not None:
+            setter(style, st)
+            got = lg.style(style).textFormat().font()
+            if got.family() == font.family() and got.pointSizeF() == font.pointSizeF():
+                return
     except (AttributeError, TypeError):
         pass
     lg.setStyleFont(style, font)
@@ -250,8 +364,11 @@ def _require_gui(what):
 def _snap_state():
     """The part of the project a structure undo can put back: layers, layouts, items."""
     layers = {}
+    root = prj.layerTreeRoot()
     for lid, lyr in prj.mapLayers().items():
-        layers[lid] = {'name': lyr.name(), 'visible': None}
+        node = root.findLayer(lid) if root is not None else None
+        layers[lid] = {'name': lyr.name(),
+                       'visible': bool(node.itemVisibilityChecked()) if node is not None else None}
     layouts = {}
     for lay in prj.layoutManager().layouts():
         items = {}
@@ -387,6 +504,14 @@ for lay in list(manager.layouts()):
 removed_items = []
 restored = []
 skipped = []
+for lid, lyr in prj.mapLayers().items():
+    _want = want_layers.get(lid)
+    if not _want or _want.get('visible') is None:
+        continue
+    _node = prj.layerTreeRoot().findLayer(lid)
+    if _node is not None and bool(_node.itemVisibilityChecked()) != bool(_want['visible']):
+        _node.setItemVisibilityChecked(bool(_want['visible']))
+        restored.append('%s visibility' % lyr.name())
 for lay in manager.layouts():
     want = want_layouts.get(lay.name())
     if want is None:
@@ -423,20 +548,42 @@ result = {
                'layers_removed': removed_layers, 'layouts_removed': removed_layouts,
                'items_removed': removed_items, 'restored': restored, 'skipped': skipped[:5]},
     'snapshots_left': len(ring),
-    'not_undone': 'feature, attribute and style edits are not reverted - only the project structure',
+    'not_undone': ('feature, attribute, style, CRS and visibility edits are not reverted, and '
+                   'nothing written to disk is removed - only layers, layouts and item geometry'),
 }`,
   open: `
-r = prj.read(P['path'])
-result = {'opened': bool(r), 'layers': len(prj.mapLayers()), 'file': prj.fileName()}`,
+path = P.get('path')
+if not path or not os.path.isfile(path):
+    raise ValueError('no project file at ' + str(path) + ' - pass an existing .qgs or .qgz path')
+_prev = prj.fileName()
+if not prj.read(path):
+    # read() rebinds fileName even when it fails, so a later save() would write the
+    # still-loaded old project to the missing path.
+    prj.setFileName(_prev)
+    raise ValueError('could not read a QGIS project from ' + path)
+result = {'opened': True, 'layers': len(prj.mapLayers()), 'file': prj.fileName()}`,
   save: `
 path = P.get('path') or prj.fileName()
 if not path:
     raise ValueError('project not saved yet: pass path')
 result = {'saved': bool(prj.write(path)), 'file': path}`,
   set_crs: `
-crs = QgsCoordinateReferenceSystem(P['crs'])
-if not crs.isValid():
-    raise ValueError('invalid crs: ' + str(P.get('crs')))
+_ck = P.get('crs_file')
+if _ck:
+    if not os.path.isfile(_ck):
+        raise ValueError('no such crs_file: ' + str(_ck))
+    with open(_ck, encoding='utf-8', errors='replace') as _fh:
+        _wkt = _fh.read().strip()
+    crs = QgsCoordinateReferenceSystem()
+    crs.createFromWkt(_wkt)
+    if not crs.isValid():
+        raise ValueError('crs_file is not WKT: ' + str(_ck))
+else:
+    if not P.get('crs'):
+        raise ValueError('set_crs needs crs (EPSG:3857) or crs_file (a .prj/.wkt with WKT)')
+    crs = QgsCoordinateReferenceSystem(P['crs'])
+    if not crs.isValid():
+        raise ValueError('invalid crs: ' + str(P.get('crs')))
 prj.setCrs(crs)
 result = {'crs': crs.authid() or crs.description()}`,
   save_as: `
@@ -450,52 +597,72 @@ result = {'saved': bool(ok), 'path': path, 'layers': len(prj.mapLayers())}`,
 
 const LAYER_BODY = {
   list: `
-_all = [{'id': l.id(), 'name': l.name(),
-         'type': 'Vector' if l.type() == 0 else 'Raster',
-         'crs': l.crs().authid() or l.crs().description(),
-         'feature_count': l.featureCount() if hasattr(l, 'featureCount') else None} for l in prj.mapLayers().values()]
+_all = [{'id': l.id(), 'name': l.name(), 'kind': _layer_kind(l),
+         'crs': _crs_name(l),
+         'feature_count': l.featureCount() if isinstance(l, QgsVectorLayer) else None} for l in prj.mapLayers().values()]
 _lim = _lim()
 result = {'count': min(len(_all), _lim), 'total': len(_all), 'truncated': len(_all) > _lim, 'layers': _all[:_lim]}`,
   info: `
 l = L(P['layer'])
-d = {'name': l.name(), 'valid': l.isValid(), 'crs': l.crs().authid() or l.crs().description(),
-     'extent': [round(v, 1) for v in (l.extent().xMinimum(), l.extent().yMinimum(),
-                                      l.extent().xMaximum(), l.extent().yMaximum())]}
+e = l.extent()
+d = {'name': l.name(), 'valid': l.isValid(), 'kind': _layer_kind(l), 'crs': _crs_name(l),
+     'extent': [_num(e.xMinimum(), 1), _num(e.yMinimum(), 1),
+                _num(e.xMaximum(), 1), _num(e.yMaximum(), 1)]}
 if isinstance(l, QgsVectorLayer):
     d.update({'type': 'vector', 'geometry': QgsWkbTypes.displayString(l.wkbType()),
               'feature_count': l.featureCount(),
               'fields': [{'name': f.name(), 'type': f.typeName()} for f in l.fields()]})
-else:
+elif isinstance(l, QgsRasterLayer):
     d.update({'type': 'raster', 'bands': l.bandCount(), 'width': l.width(), 'height': l.height(),
-              'cell_size': [round(l.rasterUnitsPerPixelX(), 6), round(l.rasterUnitsPerPixelY(), 6)]})
-    st = _band_stats(l.dataProvider(), 1, QgsRasterBandStats.Min | QgsRasterBandStats.Max)
-    d['band1_stats'] = {'min': round(st.minimumValue, 3), 'max': round(st.maximumValue, 3),
-                        'mean': round(st.mean, 3)}
+              'cell_size': [_num(l.rasterUnitsPerPixelX(), 6), _num(l.rasterUnitsPerPixelY(), 6)]})
+    # Mean is only filled in when it is asked for; without the flag it reads 0.
+    st = _band_stats(l.dataProvider(), 1,
+                     QgsRasterBandStats.Min | QgsRasterBandStats.Max | QgsRasterBandStats.Mean)
+    d['band1_stats'] = {'min': _num(st.minimumValue, 3), 'max': _num(st.maximumValue, 3),
+                        'mean': _num(st.mean, 3)}
+else:
+    d.update({'type': 'other', 'note': 'this layer kind has no bands or features - see action=list'})
 result = d`,
   fields: `
 l = L(P['layer'])
+if not isinstance(l, QgsVectorLayer):
+    raise ValueError('fields needs a vector layer; ' + l.name() + ' is ' + _layer_kind(l))
 result = [{'name': f.name(), 'type': f.typeName(), 'alias': f.alias()} for f in l.fields()]`,
   add: `
 # Suppress the "unknown CRS" prompt: a modal dialog would block the QGIS event
 # loop (the live driver polls from a timer) and hang every later tool call.
+# The "unknown CRS" prompt is modal, and a modal dialog blocks the event loop the
+# driver polls from - but the switch must not outlive this call either: it is the
+# user's profile setting, not ours. Put it back afterwards.
+_s = None
+_prev_behaviour = None
+_prev_crs = None
 try:
     from qgis.core import QgsSettings
     _s = QgsSettings()
+    _prev_behaviour = _s.value('/Projections/defaultBehaviour')
+    _prev_crs = _s.value('/Projections/layerDefaultCrs')
     _s.setValue('/Projections/defaultBehaviour', 'useProject')
-    if not _s.value('/Projections/layerDefaultCrs'):
+    if not _prev_crs:
         _s.setValue('/Projections/layerDefaultCrs', 'EPSG:4326')
 except Exception:
-    pass
+    _s = None
 path = P['path']
 prov = P.get('provider') or 'auto'
 name = P.get('name') or os.path.splitext(os.path.basename(path))[0]
 candidates = [prov] if prov != 'auto' else ['ogr', 'gdal']
 l = None
-for c in candidates:
-    cand = QgsVectorLayer(path, name, c) if c == 'ogr' else QgsRasterLayer(path, name, c)
-    if cand.isValid():
-        l = cand
-        break
+try:
+    for c in candidates:
+        cand = QgsVectorLayer(path, name, c) if c == 'ogr' else QgsRasterLayer(path, name, c)
+        if cand.isValid():
+            l = cand
+            break
+finally:
+    if _s is not None:
+        _s.setValue('/Projections/defaultBehaviour', _prev_behaviour if _prev_behaviour is not None else 'prompt')
+        if not _prev_crs:
+            _s.remove('/Projections/layerDefaultCrs')
 if l is None:
     raise ValueError('cannot load: ' + path)
 _cf = P.get('crs_file')
@@ -519,7 +686,11 @@ crs = P.get('crs') or 'EPSG:4326'
 fields = P.get('fields') or []
 uri = uri_geom + '?crs=' + crs
 for f in fields:
-    uri += '&field=' + str(f['name']) + ':' + str(f.get('type') or 'string')
+    _nm = str(f['name'])
+    if not _nm or any(ch in _nm for ch in '&:?='):
+        raise ValueError('field names go into the layer URI, so %r is not usable;'
+                         ' use letters, digits and underscores' % (_nm,))
+    uri += '&field=' + _nm + ':' + str(f.get('type') or 'string')
 l = QgsVectorLayer(uri, P['name'], 'memory')
 if not l.isValid():
     raise ValueError('cannot create memory layer')
@@ -528,13 +699,19 @@ result = {'id': l.id(), 'name': l.name(), 'uri': uri, 'fields': [f.name() for f 
   remove: `
 l = L(P['layer'])
 prj.removeMapLayer(l.id())
-result = {'removed': P['layer'], 'layers': len(prj.mapLayers())}`,
+result = {'removed': P['layer'], 'layers': len(prj.mapLayers()),
+          'note': 'removal cannot be undone: re-add the source file if you need it back'}`,
   visibility: `
 l = L(P['layer'])
+want = bool(P.get('visible', True))
 node = prj.layerTreeRoot().findLayer(l.id())
+changed = False
 if node is not None:
-    node.setItemVisibilityChecked(bool(P.get('visible', True)))
-result = {'layer': l.name(), 'visible': bool(P.get('visible', True))}`,
+    changed = bool(node.itemVisibilityChecked()) != want
+    node.setItemVisibilityChecked(want)
+result = {'layer': l.name(), 'visible': want, 'changed': changed}
+if node is None:
+    result['note'] = 'this layer is not in the layer tree, so nothing changed'`,
   crs: `
 l = L(P['layer'])
 crs = QgsCoordinateReferenceSystem(P['crs'])
@@ -569,30 +746,51 @@ op = P.get('opacity')
 if op is not None:
     sym.setOpacity(float(op)); changed.append('opacity')
 sz = P.get('size')
+wd = P.get('width')
+missed = []
 if sz is not None:
     # The schema offers size/width, so a point layer has to resize too: reporting
     # only "color, opacity" made a successful call look like a no-op on the map.
+    hit = False
     for _sl2 in sym.symbolLayers():
         if hasattr(_sl2, 'setSize'):
             _sl2.setSize(float(sz))
-    changed.append('size')
-wd = P.get('width')
+            hit = True
+    if hit:
+        changed.append('size')
+    else:
+        missed.append('size')
 if wd is not None:
+    hit = False
     for _sl3 in sym.symbolLayers():
         if hasattr(_sl3, 'setWidth'):
             _sl3.setWidth(float(wd))
-    changed.append('width')
+            hit = True
+    if hit:
+        changed.append('width')
+    else:
+        missed.append('width')
+if not changed and missed:
+    raise ValueError('this symbol ignores ' + ', '.join(missed) + '; try action=symbol to'
+                     ' rebuild it from scratch, or set color/opacity instead')
 l.setRenderer(QgsSingleSymbolRenderer(sym))
 l.triggerRepaint()
 result = {'layer': l.name(), 'changed': changed, 'color': c, 'opacity': sym.opacity(),
-          'size': sz, 'width': wd}`,
+          'size': sz if 'size' in changed else None, 'width': wd if 'width' in changed else None}
+if missed:
+    result['ignored'] = missed`,
   classify: `
 l = L(P['layer'])
+if not isinstance(l, QgsVectorLayer):
+    raise ValueError('classify needs a vector layer; ' + l.name() + ' is ' + _layer_kind(l)
+                     + ' - use raster_style for rasters')
 field = P['field']
 if l.fields().indexOf(field) < 0:
     raise ValueError('field not found: %s (fields: %s) - action=fields lists them with their types'
                      % (field, _names(list(l.fields())) or 'none'))
-mode = P.get('mode') or 'categorized'
+mode = str(P.get('mode') or 'categorized').strip().lower()
+if mode not in ('categorized', 'graduated'):
+    raise ValueError('classify mode must be categorized or graduated; got ' + str(P.get('mode')))
 colors = P.get('colors') or []
 def col(i, default):
     return QColor(colors[i] if i < len(colors) else default)
@@ -625,9 +823,24 @@ if mode == 'categorized':
     l.setRenderer(QgsCategorizedSymbolRenderer(field, cats))
     result = {'layer': l.name(), 'mode': mode, 'classes': len(cats), 'values': values}
 else:
-    n = int(P.get('classes') or 5)
-    lo = float(l.minimumValue(l.fields().indexOf(field)))
-    hi = float(l.maximumValue(l.fields().indexOf(field)))
+    try:
+        n = int(P.get('classes') or 5)
+    except (TypeError, ValueError):
+        raise ValueError('classes must be a number between 2 and 32; got ' + str(P.get('classes')))
+    if not 2 <= n <= 32:
+        raise ValueError('classes must be between 2 and 32; got ' + str(n))
+    if l.featureCount() <= 0:
+        raise ValueError('graduated needs values to bin, and ' + l.name() + ' is empty; '
+                         'add features first, or use mode=categorized')
+    _lo, _hi = l.minimumValue(l.fields().indexOf(field)), l.maximumValue(l.fields().indexOf(field))
+    try:
+        lo, hi = float(_lo), float(_hi)
+    except (TypeError, ValueError):
+        raise ValueError('graduated needs a numeric field; ' + field + ' holds ' + str(_lo)
+                         + ' - use mode=categorized for text')
+    if hi <= lo:
+        # a field with one distinct value cannot be binned: one class says more than five
+        n = 1
     step = (hi - lo) / n if hi > lo else 1.0
     ranges = []
     start = col(0, '#eef4e4')
@@ -657,8 +870,14 @@ if P.get('enabled') is False:
     l.setLabelsEnabled(False)
     result = {'layer': l.name(), 'labels': False}
 else:
+    _fld = P.get('field')
+    if not _fld:
+        raise ValueError('labels needs field: the attribute to draw; action=fields lists them')
+    if l.fields().indexOf(_fld) < 0:
+        raise ValueError('field not found: %s (fields: %s) - action=fields lists them'
+                         % (_fld, _names(list(l.fields())) or 'none'))
     ps = QgsPalLayerSettings()
-    ps.fieldName = P['field']
+    ps.fieldName = _fld
     tf = QgsTextFormat()
     tf.setFont(QFont(P.get('family') or 'Microsoft YaHei', int(P.get('size') or 8)))
     tf.setSize(float(P.get('size') or 8))
@@ -678,9 +897,11 @@ else:
     l.setLabeling(QgsVectorLayerSimpleLabeling(ps))
     l.setLabelsEnabled(True)
     l.triggerRepaint()
-    result = {'layer': l.name(), 'labels': True, 'field': P['field']}`,
+    result = {'layer': l.name(), 'labels': True, 'field': _fld}`,
   reproject: `
 src = L(P['layer'])
+if not isinstance(src, QgsVectorLayer):
+    raise ValueError('reproject needs a vector layer; ' + src.name() + ' is ' + _layer_kind(src))
 dst = QgsCoordinateReferenceSystem(P['target_crs'])
 if not dst.isValid():
     raise ValueError('invalid crs: ' + str(P.get('target_crs')))
@@ -690,10 +911,18 @@ ml = QgsVectorLayer('%s?crs=%s' % (wkt.split(' ')[0] if wkt else 'Point', dst.au
 ml.dataProvider().addAttributes(list(src.fields()))
 ml.updateFields()
 xf = QgsCoordinateTransform(src.crs(), dst, prj)
-feats = []
+feats, failed = [], 0
 for f in src.getFeatures():
     g = QgsGeometry(f.geometry())
-    g.transform(xf)
+    ok = True
+    try:
+        if g.transform(xf) != 0:
+            ok = False
+    except Exception:
+        ok = False
+    if not ok:
+        failed += 1
+        continue
     nf = QgsFeature(ml.fields())
     nf.setGeometry(g)
     nf.setAttributes(f.attributes())
@@ -701,16 +930,19 @@ for f in src.getFeatures():
 ml.dataProvider().addFeatures(feats)
 ml.updateExtents()
 prj.addMapLayer(ml)
-result = {'name': name, 'crs': dst.authid(), 'feature_count': ml.featureCount()}`,
+result = {'name': name, 'crs': dst.authid(), 'feature_count': ml.featureCount()}
+if failed:
+    result['skipped'] = failed
+    result['note'] = 'features whose geometry could not be transformed were left out'`,
   export: `
 l = L(P['layer'])
 if not isinstance(l, QgsVectorLayer):
-    raise ValueError('only vector layers can be exported')
-from qgis.core import QgsVectorFileWriter
+    raise ValueError('only vector layers can be exported; ' + l.name() + ' is ' + _layer_kind(l))
 fmt = (P.get('format') or os.path.splitext(P.get('path') or '')[1].lstrip('.').lower() or 'geojson')
+fmt = 'geojson' if fmt == 'json' else fmt
 driver = {'gpkg': 'GPKG', 'geojson': 'GeoJSON', 'shp': 'ESRI Shapefile', 'csv': 'CSV'}.get(fmt)
 if not driver:
-    raise ValueError('unsupported format: ' + fmt)
+    raise ValueError('unsupported format: ' + fmt + ' - one of gpkg, geojson, shp, csv')
 path = P.get('path')
 if not path:
     # No path means "just give me a file": the layer name is unique enough, and a call
@@ -719,48 +951,64 @@ if not path:
     _dir = os.path.join(os.environ.get('TEMP') or tempfile.gettempdir(), 'dsh-qgis-driver')
     if not os.path.isdir(_dir):
         os.makedirs(_dir, exist_ok=True)
-    path = os.path.join(_dir, str(l.name()) + _ext)
-_d = os.path.dirname(path)
-if _d and not os.path.isdir(_d):
-    os.makedirs(_d, exist_ok=True)
-if os.path.exists(path):
-    os.remove(path)
-opts = QgsVectorFileWriter.SaveVectorOptions()
-opts.driverName = driver
-opts.fileEncoding = 'UTF-8'
-ret = QgsVectorFileWriter.writeAsVectorFormatV3(l, path, prj.transformContext(), opts)
-if int(ret[0]) != 0:
-    raise ValueError('write failed: ' + str(ret))
-result = {'path': path, 'file_path': path, 'format': fmt, 'bytes': os.path.getsize(path)}`,
+    path = os.path.join(_dir, _safe_name(l.name()) + _ext)
+_bytes = _write_vector(l, driver, path)
+result = {'path': path, 'file_path': path, 'format': fmt, 'bytes': _bytes}`,
   export_table: `
 l = L(P['layer'])
+if not isinstance(l, QgsVectorLayer):
+    raise ValueError('export_table needs a vector layer; ' + l.name() + ' is ' + _layer_kind(l))
 fields = [f.name() for f in l.fields()]
 rows = [[f[n] for n in fields] for f in l.getFeatures()]
-fmt = P.get('format') or 'csv'
+def _cell(v):
+    if v is None or isinstance(v, (int, bool, str)):
+        return v
+    if isinstance(v, float):
+        return _num(v, 10)
+    if isinstance(v, (bytes, bytearray)):
+        return base64.b64encode(bytes(v)).decode('ascii')
+    _iso = getattr(v, 'isoformat', None)
+    if callable(_iso):
+        return _iso()
+    return str(v)
+fmt = (P.get('format') or os.path.splitext(P.get('path') or '')[1].lstrip('.').lower() or 'csv')
 path = P.get('path')
-if path:
-    if fmt == 'json':
-        with open(path, 'w', encoding='utf-8') as fh:
-            json.dump({'fields': fields, 'rows': rows}, fh, ensure_ascii=False)
-    else:
-        import csv
-        with open(path, 'w', encoding='utf-8-sig', newline='') as fh:
-            w = csv.writer(fh); w.writerow(fields); w.writerows(rows)
-    result = {'path': path, 'file_path': path, 'rows': len(rows), 'columns': fields}
+if fmt in ('gpkg', 'geojson', 'shp'):
+    if not path:
+        _ext = {'gpkg': '.gpkg', 'geojson': '.geojson', 'shp': '.shp'}[fmt]
+        path = os.path.join(_OUT, _safe_name(l.name()) + _ext)
+    _bytes = _write_vector(l, {'gpkg': 'GPKG', 'geojson': 'GeoJSON', 'shp': 'ESRI Shapefile'}[fmt], path)
+    result = {'path': path, 'file_path': path, 'format': fmt, 'rows': len(rows), 'bytes': _bytes}
 elif fmt == 'json':
-    result = {'fields': fields, 'rows': rows[:10000], 'truncated': len(rows) > 10000}
-else:
-    # The vector export defaults to a temp file, so the table must too: a bare row
-    # count with a hint read like a failed export, and it was the only Chinese string.
-    path = os.path.join(_OUT, l.name() + '.csv')
-    _dt = os.path.dirname(path)
-    if _dt and not os.path.isdir(_dt):
-        os.makedirs(_dt, exist_ok=True)
+    data = {'fields': fields, 'rows': [[_cell(v) for v in r] for r in rows]}
+    if path:
+        _d = os.path.dirname(path)
+        if _d and not os.path.isdir(_d):
+            os.makedirs(_d, exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(json.dumps(data, ensure_ascii=False, default=str))
+        result = {'path': path, 'file_path': path, 'format': 'json', 'rows': len(rows), 'columns': fields}
+    else:
+        result = {'fields': fields, 'rows': data['rows'][:10000], 'truncated': len(rows) > 10000}
+elif fmt == 'csv':
+    if not path:
+        path = os.path.join(_OUT, _safe_name(l.name()) + '.csv')
+        _hint = 'no path given, so this went to a temp file - pass path to choose the name'
+    else:
+        _hint = None
+    _d = os.path.dirname(path)
+    if _d and not os.path.isdir(_d):
+        os.makedirs(_d, exist_ok=True)
     import csv
     with open(path, 'w', encoding='utf-8-sig', newline='') as fh:
-        w = csv.writer(fh); w.writerow(fields); w.writerows(rows)
-    result = {'path': path, 'format': 'csv', 'rows': len(rows), 'columns': fields,
-              'hint': 'no path given, so this went to a temp file - pass path to choose the name'}`,
+        w = csv.writer(fh)
+        w.writerow(fields)
+        w.writerows([[_cell(v) for v in r] for r in rows])
+    result = {'path': path, 'file_path': path, 'format': 'csv', 'rows': len(rows), 'columns': fields}
+    if _hint:
+        result['hint'] = _hint
+else:
+    raise ValueError('unsupported format: ' + fmt + ' - one of csv, json, gpkg, geojson, shp')`,
   style_multi: `
 lyr = L(P['layer'])
 if not isinstance(lyr, QgsVectorLayer):
@@ -790,7 +1038,10 @@ def _sym(i, v):
 cats = [QgsRendererCategory(v, _sym(i, v), str(v)) for i, v in enumerate(vals)]
 lyr.setRenderer(QgsCategorizedSymbolRenderer(fld, cats))
 lyr.triggerRepaint()
-result = {'layer': lyr.name(), 'field': fld, 'classes': len(cats), 'values': [str(v) for v in vals[:30]]}`,
+result = {'layer': lyr.name(), 'field': fld, 'classes': len(cats), 'values': [str(v) for v in vals[:30]]}
+if len(vals) >= 60:
+    result['truncated'] = True
+    result['note'] = 'stopped at 60 classes; pass colors to control the palette, or use style_rule for the long tail'`,
   style_rule: `
 lyr = L(P['layer'])
 rules = P.get('rules') or []
@@ -894,17 +1145,30 @@ for _l in prj.mapLayers().values():
         rl = _l
         break
 if rl is None:
+    _other = [x for x in prj.mapLayers().values() if x.name() == _name]
+    if _other:
+        raise ValueError('%s is a %s layer - raster_style needs a raster; use classify/style for vectors'
+                         % (_name, _layer_kind(_other[0])))
     raise ValueError('raster not found: ' + str(_name) + ' (list first)')
-mode = (P.get('mode') or 'pseudocolor').lower()
+mode = str(P.get('mode') or 'pseudocolor').strip().lower()
+if mode not in ('pseudocolor', 'gray', 'rgb'):
+    raise ValueError('raster_style mode must be pseudocolor, gray or rgb; got ' + str(P.get('mode')))
 prov = rl.dataProvider()
 if prov is None:
     raise RuntimeError('raster has no data provider')
+_nb = int(rl.bandCount())
+bands = [int(b) for b in (P.get('bands') or ([1, 2, 3] if mode == 'rgb' else []))]
+if mode == 'rgb':
+    if len(bands) != 3:
+        raise ValueError('rgb needs three band numbers; got ' + str(P.get('bands')))
+    for _b in bands:
+        if _b < 1 or _b > _nb:
+            raise ValueError('band out of range: this raster has %d band(s); got %s' % (_nb, bands))
 band = int(P.get('band') or 1)
+if band < 1 or band > _nb:
+    raise ValueError('band out of range: this raster has %d band(s); got %d' % (_nb, band))
 info = {'layer': rl.name(), 'mode': mode}
 if mode == 'rgb':
-    bands = [int(b) for b in (P.get('bands') or [])]
-    if len(bands) != 3:
-        raise ValueError('mode=rgb needs bands: [red, green, blue]')
     renderer = QgsMultiBandColorRenderer(prov, bands[0], bands[1], bands[2])
     info['bands'] = bands
 elif mode == 'gray':
@@ -968,10 +1232,15 @@ result = {'layer': l.name(), 'count': len(rows), 'limit': _lim, 'truncated': _tr
           'total': int(l.featureCount()) if not expr else None, 'rows': rows}`,
   select: `
 l = L(P['layer'])
-mode = P.get('mode') or 'replace'
+if not isinstance(l, QgsVectorLayer):
+    raise ValueError('select needs a vector layer; ' + l.name() + ' is raster')
+mode = (P.get('mode') or 'replace').lower()
+if mode not in ('replace', 'new', 'add', 'remove'):
+    raise ValueError('mode must be replace, new, add or remove; got ' + mode)
 expr = P.get('expression') or ''
 fids = [f.id() for f in l.getFeatures(QgsFeatureRequest().setFilterExpression(expr) if expr else QgsFeatureRequest())]
-if mode == 'replace':
+if mode in ('replace', 'new'):
+    # 'new' is the QGIS name for replacing the selection, not for subtracting the hits.
     l.selectByIds(fids)
 elif mode == 'add':
     cur = set(l.selectedFeatureIds()); l.selectByIds(list(cur | set(fids)))
@@ -986,14 +1255,22 @@ for _l2, _what in ((l, 'layer'), (src, 'source_layer')):
                          ' - raster/vector work belongs to qgis_analysis (zonal_stats, clip)')
 pred = (P.get('predicate') or 'intersects').lower()
 dist = float(P.get('distance') or 0)
+_xf = None
+if src.crs() != l.crs():
+    # Comparing a layer in one CRS with a source in another compares numbers, not places.
+    _xf = QgsCoordinateTransform(src.crs(), l.crs(), prj)
 geoms = []
 for f in src.getFeatures():
     g = f.geometry()
     if dist > 0:
         g = g.buffer(dist, 8)
     if not g.isEmpty():
+        if _xf is not None:
+            g.transform(_xf)
         geoms.append(g)
-mode = P.get('mode') or 'new'
+mode = (P.get('mode') or 'replace').lower()
+if mode not in ('replace', 'new', 'add', 'remove'):
+    raise ValueError('mode must be replace, new, add or remove; got ' + mode)
 hit = []
 for f in l.getFeatures():
     g = f.geometry()
@@ -1019,7 +1296,7 @@ for f in l.getFeatures():
             break
     if ok:
         hit.append(f.id())
-if mode == 'new':
+if mode in ('replace', 'new'):
     l.selectByIds(hit)
 elif mode == 'add':
     l.selectByIds(list(set(l.selectedFeatureIds()) | set(hit)))
@@ -1052,11 +1329,21 @@ if _missing:
 for k, v in values.items():
     f[k] = v
 if P.get('geometry_wkt'):
-    f.setGeometry(QgsGeometry.fromWkt(P['geometry_wkt']))
+    _g = QgsGeometry.fromWkt(P['geometry_wkt'])
+    if _g.isNull() or _g.isEmpty():
+        raise ValueError('geometry_wkt does not parse: %s - write it as WKT, e.g. '
+                         '"POINT (116.4 39.9)" or "POLYGON ((...))", or drop it' % P['geometry_wkt'])
+    f.setGeometry(_g)
 l.startEditing()
 ok = l.addFeature(f)
-l.commitChanges()
-result = {'layer': l.name(), 'added': bool(ok), 'feature_count': l.featureCount()}`,
+if not ok:
+    l.rollBack()
+    raise ValueError('the layer refused the feature (addFeature returned false) - nothing was added')
+if not l.commitChanges():
+    _errs = '; '.join(str(e) for e in l.commitErrors()) or 'the provider refused the change'
+    l.rollBack()
+    raise ValueError('the feature could not be committed: %s - nothing was added' % _errs)
+result = {'layer': l.name(), 'added': True, 'feature_count': l.featureCount()}`,
   update: `
 l = L(P['layer'])
 if not P.get('confirm'):
@@ -1075,13 +1362,21 @@ if _missing:
             ', '.join(repr(m) for m in _missing),
             ', '.join(fl.name() for fl in l.fields()) or 'none'))
 l.startEditing()
-n = 0
+n, bad = 0, 0
 for f in l.getFeatures(req):
     for k, i in idx.items():
-        l.changeAttributeValue(f.id(), i, values[k])
+        if not l.changeAttributeValue(f.id(), i, values[k]):
+            bad += 1
     n += 1
-l.commitChanges()
-result = {'layer': l.name(), 'updated': n}`,
+if not l.commitChanges():
+    _errs = '; '.join(str(e) for e in l.commitErrors()) or 'the provider refused the change'
+    l.rollBack()
+    raise ValueError('the changes could not be committed: %s - nothing was changed' % _errs)
+result = {'layer': l.name(), 'updated': n, 'limit': limit,
+          'truncated': bool(n >= limit and not expr)}
+if bad:
+    result['rejected'] = bad
+    result['note'] = 'the provider refused %d value(s); check the field types' % bad`,
   delete: `
 l = L(P['layer'])
 if not P.get('confirm'):
@@ -1095,8 +1390,13 @@ fids = [f.id() for f in l.getFeatures(req)]
 l.startEditing()
 for fid in fids:
     l.deleteFeature(fid)
-l.commitChanges()
-result = {'layer': l.name(), 'deleted': len(fids), 'feature_count': l.featureCount()}`,
+if not l.commitChanges():
+    _errs = '; '.join(str(e) for e in l.commitErrors()) or 'the provider refused the change'
+    l.rollBack()
+    raise ValueError('the deletions could not be committed: %s - nothing was deleted' % _errs)
+result = {'layer': l.name(), 'deleted': len(fids), 'limit': limit,
+          'truncated': bool(len(fids) >= limit and not expr),
+          'feature_count': l.featureCount()}`,
   field_add: `
 l = L(P['layer'])
 if l.fields().indexOf(P['field']) >= 0:
@@ -1108,10 +1408,17 @@ tnames = {'string': 'String', 'integer': 'Int', 'double': 'Double', 'date': 'Dat
 tname = (P.get('field_type') or 'double')
 ftype = getattr(_QV, tnames.get(tname, 'Double'), _QV.Double)
 l.startEditing()
-l.dataProvider().addAttributes([QgsField(P['field'], ftype, tname)])
+if not l.dataProvider().addAttributes([QgsField(P['field'], ftype, tname)]):
+    l.rollBack()
+    raise ValueError('the provider refused the new field %s - nothing was added' % P['field'])
 l.updateFields()
-l.commitChanges()
-result = {'layer': l.name(), 'field': l.fields()[-1].name(), 'added': True}`,
+if not l.commitChanges():
+    _errs = '; '.join(str(e) for e in l.commitErrors()) or 'the provider refused the change'
+    l.rollBack()
+    raise ValueError('the new field could not be committed: %s - nothing was added' % _errs)
+if l.fields().indexOf(P['field']) < 0:
+    raise ValueError('the field %s is still missing after the edit - the provider ignored it' % P['field'])
+result = {'layer': l.name(), 'field': P['field'], 'added': True}`,
   field_calc: `
 l = L(P['layer'])
 if not P.get('expression'):
@@ -1143,7 +1450,10 @@ for f in l.getFeatures():
         nulls += 1
     l.changeAttributeValue(f.id(), idx, val)
     n += 1
-l.commitChanges()
+if not l.commitChanges():
+    _errs = '; '.join(str(e) for e in l.commitErrors()) or 'the provider refused the change'
+    l.rollBack()
+    raise ValueError('the calculated values could not be committed: %s - nothing was changed' % _errs)
 result = {'layer': l.name(), 'field': P['field'], 'updated': n}
 if nulls:
     result['nulls'] = nulls`,
@@ -1153,9 +1463,14 @@ idx = l.fields().indexOf(P['field'])
 if idx < 0:
     raise ValueError('field not found: ' + P['field'])
 l.startEditing()
-l.dataProvider().deleteAttributes([idx])
+if not l.dataProvider().deleteAttributes([idx]):
+    l.rollBack()
+    raise ValueError('the provider refused to delete %s - nothing was changed' % P['field'])
 l.updateFields()
-l.commitChanges()
+if not l.commitChanges():
+    _errs = '; '.join(str(e) for e in l.commitErrors()) or 'the provider refused the change'
+    l.rollBack()
+    raise ValueError('the field could not be deleted: %s - nothing was changed' % _errs)
 result = {'layer': l.name(), 'field': P['field'], 'removed': True}`,
   field_rename: `
 l = L(P['layer'])
@@ -1165,8 +1480,14 @@ idx = l.fields().indexOf(P['field'])
 if idx < 0:
     raise ValueError('field not found: ' + P['field'])
 l.startEditing()
-l.renameAttribute(idx, P['new_name'])
-l.commitChanges()
+if not l.renameAttribute(idx, P['new_name']):
+    l.rollBack()
+    raise ValueError('the provider refused to rename %s to %s - nothing was changed'
+                     % (P['field'], P['new_name']))
+if not l.commitChanges():
+    _errs = '; '.join(str(e) for e in l.commitErrors()) or 'the provider refused the change'
+    l.rollBack()
+    raise ValueError('the rename could not be committed: %s - nothing was changed' % _errs)
 result = {'layer': l.name(), 'from': P['field'], 'to': P['new_name']}`,
   table: `
 lyr = L(P['layer'])
@@ -1202,9 +1523,14 @@ lm = prj.layoutManager()
 if lm.layoutByName(name) is not None:
     raise ValueError('layout already exists: ' + name)
 lay = QgsPrintLayout(prj); lay.setName(name); lay.initializeDefaults()
-if P.get('page_width') and P.get('page_height'):
+_pw, _ph = P.get('page_width'), P.get('page_height')
+if (_pw is None) != (_ph is None):
+    raise ValueError('page_width and page_height go together; got %r and %r' % (_pw, _ph))
+if _pw is not None and _ph is not None:
+    if float(_pw) <= 0 or float(_ph) <= 0:
+        raise ValueError('page size must be positive; got %sx%s mm' % (_pw, _ph))
     pg = lay.pageCollection().pages()[0]
-    pg.setPageSize(QgsLayoutSize(float(P['page_width']), float(P['page_height']), MM()))
+    pg.setPageSize(QgsLayoutSize(float(_pw), float(_ph), MM()))
 lm.addLayout(lay)
 _bg = P.get('background')
 if _bg:
@@ -1222,7 +1548,9 @@ items = []
 for it in lay.items():
     if not isinstance(it, QgsLayoutItem):
         continue
-    d = {'index': len(items), 'uuid': it.uuid(), 'kind': type(it).__name__, 'rect': rect_of(it)}
+    if _is_page(it):
+        continue
+    d = {'index': len(items), 'uuid': _item_uuid(it), 'kind': type(it).__name__, 'rect': rect_of(it)}
     if isinstance(it, QgsLayoutItemMap):
         d['layers'] = [l.name() for l in it.layers()]
         # The extent is what decides whether the frame shows anything: an item with no
@@ -1244,6 +1572,10 @@ w = P.get('width'); h = P.get('height')
 z = P.get('z')
 layers = [L(n) for n in (P.get('layers') or [])]
 item = None
+# A table creates one label per cell; every other kind creates a single item. Without
+# this default the trailing check for created items raised NameError for
+# map/legend/scalebar/text - i.e. every add_item that was not a table.
+made = []
 if kind == 'map':
     if w is None:
         # 160 mm is the A4 landscape default that leaves room for a legend; refusing
@@ -1256,13 +1588,15 @@ if kind == 'map':
     target = L(fit) if fit else (layers[0] if layers else None)
     if target is not None:
         e = target.extent()
-        if e.width() <= 0 and e.height() <= 0:
-            # A single point has a zero-area extent: pad it or the map renders blank.
-            pad = 0.01 if target.crs().isGeographic() else 100.0
-            e = QgsRectangle(e.xMinimum() - pad, e.yMinimum() - pad,
-                             e.xMaximum() + pad, e.yMaximum() + pad)
+        # A point has a zero-area extent and a flat line has one zero axis: pad each axis
+        # on its own, or the aspect below divides by zero (and the frame renders blank).
+        _pad = 0.01 if target.crs().isGeographic() else 100.0
+        if e.width() <= 0:
+            e.setXMinimum(e.xMinimum() - _pad); e.setXMaximum(e.xMaximum() + _pad)
+        if e.height() <= 0:
+            e.setYMinimum(e.yMinimum() - _pad); e.setYMaximum(e.yMaximum() + _pad)
         if h is None:
-            h = float(w) / (e.width() / e.height())
+            h = float(w) * e.height() / e.width()
         _page = lay.pageCollection().pages()[0].pageSize()
         _maxh = _page.height() - y - 5
         if _maxh > 5 and float(h) > _maxh:
@@ -1289,7 +1623,12 @@ if kind == 'map':
     if _rect is not None:
         # An explicit extent wins over the layer framing: it is the only way to frame a
         # subject that is not a whole layer (a corner of a raster, a padded view).
-        _crs = P.get('crs') or (target.crs() if target is not None else prj.crs())
+        if P.get('crs'):
+            _crs = P['crs']
+        elif prj.crs().isValid():
+            _crs = prj.crs().authid()
+        else:
+            _crs = target.crs().authid() if target is not None else 'EPSG:4326'
         _r = QgsCoordinateReferenceSystem(_crs)
         if _r.isValid() and prj.crs().isValid() and _r != prj.crs():
             _rect = QgsCoordinateTransform(_r, prj.crs(), prj).transformBoundingBox(_rect)
@@ -1586,9 +1925,10 @@ else:
     it.attemptResize(QgsLayoutSize(nw, nh, MM()))
     _rect = _extent_arg(P) if isinstance(it, QgsLayoutItemMap) else None
     if _rect is not None:
-        _crs = QgsCoordinateReferenceSystem(P.get('crs') or prj.crs().authid())
-        if _crs.isValid() and prj.crs().isValid() and _crs != prj.crs():
-            _rect = QgsCoordinateTransform(_crs, prj.crs(), prj).transformBoundingBox(_rect)
+        _in = QgsCoordinateReferenceSystem(P.get('crs') or prj.crs().authid())
+        _map_crs = it.crs() if it.crs().isValid() else prj.crs()
+        if _in.isValid() and _map_crs.isValid() and _in != _map_crs:
+            _rect = QgsCoordinateTransform(_in, _map_crs, prj).transformBoundingBox(_rect)
         it.zoomToExtent(_rect)
         it.invalidateCache()
     lay.refresh()
@@ -1614,8 +1954,9 @@ P['layout_name'] = _layout_name
 lay = LAYOUT(_layout_name)
 
 
-def _export_one(_fmt):
+def _export_one(_fmt, _tag=None):
     import tempfile
+    want = _tagged(P['path'], _tag) if P.get('path') else None
     for _it in lay.items():
         try:
             if isinstance(_it, QgsLayoutItemMap):
@@ -1624,8 +1965,8 @@ def _export_one(_fmt):
             pass
     lay.refresh()
     if _fmt == 'pdf':
-        if P.get('path'):
-            path = P['path']
+        if want:
+            path = want
         else:
             fd, path = tempfile.mkstemp(suffix='.pdf')
             os.close(fd)
@@ -1639,7 +1980,7 @@ def _export_one(_fmt):
         st2.dpi = int(P.get('dpi') or 300)
         r2 = _quiet_call(lambda: QgsLayoutExporter(lay).exportToImage(png, st2))
         return {'format': 'pdf', 'result': r, 'size_bytes': os.path.getsize(path),
-                'file_path': path if P.get('path') else _publish(path, 'pdf'),
+                'file_path': path if want else _publish(path, 'pdf'),
                 'image_path': _publish(png, 'png') if r2 == 0 and os.path.exists(png) else None,
                 'hint': 'image_path is a PNG preview (read_image it); file_path is the deliverable PDF'}
     st = QgsLayoutExporter.ImageExportSettings()
@@ -1649,9 +1990,17 @@ def _export_one(_fmt):
     r = _quiet_call(lambda: QgsLayoutExporter(lay).exportToImage(path, st))
     if r != 0 or not os.path.exists(path):
         raise RuntimeError('layout export failed (result %s)' % r)
-    return {'format': 'png', 'result': r, 'size_bytes': os.path.getsize(path),
-            'image_path': _publish(path, 'png'),
-            'hint': 'read_image the image_path'}
+    out = {'format': 'png', 'result': r, 'size_bytes': os.path.getsize(path),
+           'image_path': _publish(path, 'png'),
+           'hint': 'read_image the image_path'}
+    if want:
+        _d = os.path.dirname(want)
+        if _d and not os.path.isdir(_d):
+            os.makedirs(_d, exist_ok=True)
+        shutil.copyfile(path, want)
+        out['file_path'] = want
+        out['hint'] = 'file_path is the PNG that was asked for; image_path is the same image'
+    return out
 
 
 _fmts = [str(f).lower() for f in (P.get('formats') or []) if str(f).lower() in ('png', 'pdf')]
@@ -1662,7 +2011,7 @@ if _single in ('png', 'pdf'):
 if len(_fmts) > 1:
     _out = []
     for _f in _fmts:
-        _out.append(_export_one(_f))
+        _out.append(_export_one(_f, _f))
     result = {'count': len(_out), 'results': _out}
 else:
     result = _export_one((_fmts or [P.get('format') or 'png'])[0])`,
@@ -1671,12 +2020,14 @@ else:
 lay = LAYOUT(P['layout_name'])
 atlas = lay.atlas()
 if not atlas.enabled():
-    raise ValueError('layout atlas is not enabled')
+    raise ValueError('layout atlas is not enabled - turn it on in the layout designer first')
 atlas.updateFeatures()
 n = atlas.count()
-import base64, tempfile
-st = QgsLayoutExporter.ImageExportSettings() if (P.get('format') or 'pdf') == 'png' else None
-fd, path = tempfile.mkstemp(suffix='.pdf' if st is None else '.png'); os.close(fd)
+if n <= 0:
+    raise ValueError('layout atlas covers no features')
+import glob
+import tempfile
+fmt = (P.get('format') or 'pdf').lower()
 for _it in lay.items():
     try:
         if isinstance(_it, QgsLayoutItemMap):
@@ -1684,23 +2035,52 @@ for _it in lay.items():
     except Exception:
         pass
 lay.refresh()
+fd, path = tempfile.mkstemp(suffix='.pdf' if fmt == 'pdf' else '.png')
+os.close(fd)
 os.remove(path)
-if st is None:
-    r = _quiet_call(lambda: QgsLayoutExporter(lay).exportToPdf(path, QgsLayoutExporter.PdfExportSettings()))
+if fmt == 'pdf':
+    st = QgsLayoutExporter.PdfExportSettings()
+    r = _quiet_call(lambda: QgsLayoutExporter(lay).exportToPdf(atlas, path, st))
+    if r != 0 or not os.path.exists(path):
+        raise RuntimeError('atlas pdf export failed (result %s)' % r)
     fd2, png = tempfile.mkstemp(suffix='.png'); os.close(fd2); os.remove(png)
     st2 = QgsLayoutExporter.ImageExportSettings()
-    st2.dpi = int(P.get('dpi') or 200)
-    r2 = _quiet_call(lambda: QgsLayoutExporter(lay).exportToImage(png, st2))
-    result = {'format': 'pdf', 'pages': n, 'result': r, 'size_bytes': os.path.getsize(path),
-              'file_path': _publish(path, 'pdf'),
-              'image_path': _publish(png, 'png') if r2 == 0 and os.path.exists(png) else None,
-              'hint': 'image_path 是 PNG 预览（用 read_image 看）；file_path 是交付用 PDF'}
+    st2.dpi = int(P.get('dpi') or 150)
+    r2 = _quiet_call(lambda: QgsLayoutExporter(lay).exportToImage(atlas, png, st2))
+    _pages = sorted(glob.glob(os.path.splitext(png)[0] + '*.png'))
+    out = {'format': 'pdf', 'pages': n, 'result': r, 'size_bytes': os.path.getsize(path),
+           'file_path': _publish(path, 'pdf'),
+           'image_path': _publish(_pages[0], 'png') if _pages else None,
+           'hint': 'file_path is the atlas PDF, one page per feature; image_path previews the first page'}
+    _files = [path]
 else:
+    st = QgsLayoutExporter.ImageExportSettings()
     st.dpi = int(P.get('dpi') or 300)
-    r = _quiet_call(lambda: QgsLayoutExporter(lay).exportToImage(path, st))
-    result = {'format': 'png', 'pages': n, 'result': r, 'size_bytes': os.path.getsize(path),
-              'image_path': _publish(path, 'png'),
-              'hint': '使用 read_image 工具查看该图片路径'}`,
+    r = _quiet_call(lambda: QgsLayoutExporter(lay).exportToImage(atlas, path, st))
+    _pages = sorted(glob.glob(os.path.splitext(path)[0] + '*.png'))
+    if r != 0 or not _pages:
+        raise RuntimeError('atlas png export failed (result %s)' % r)
+    out = {'format': 'png', 'pages': n, 'files': len(_pages), 'result': r,
+           'size_bytes': sum(os.path.getsize(f) for f in _pages),
+           'image_path': _publish(_pages[0], 'png'),
+           'hint': 'one file per feature; image_path is the first page'}
+    _files = _pages
+want = P.get('path')
+if want:
+    _stem, _ext = os.path.splitext(want)
+    if _ext and len(_files) > 1:
+        raise ValueError('an atlas writes one file per feature, so path must be a directory;'
+                         ' got %s - pass something like ...\\atlas_out' % want)
+    _dir = want if len(_files) > 1 else os.path.dirname(want) or '.'
+    os.makedirs(_dir, exist_ok=True)
+    _copied = []
+    for _i, _f in enumerate(_files):
+        _tgt = os.path.join(_dir, '%s_%s%s' % (_safe_name(lay.name()), _i + 1, os.path.splitext(_f)[1])) if len(_files) > 1 else want
+        shutil.copyfile(_f, _tgt)
+        _copied.append(_tgt)
+    out['requested_path'] = want
+    out['files'] = _copied
+result = out`,
   legend_edit: `
 lay = LAYOUT(P['layout'])
 lgs = [it for it in lay.items() if isinstance(it, QgsLayoutItemLegend)]
@@ -1737,13 +2117,19 @@ elif op == 'text':
     if not target:
         raise ValueError('op=text needs layer: the legend row to rename '
                          '(action=info lists the rows)')
+    if not txt:
+        raise ValueError('op=text needs text: the label to show in the legend row')
+    # Manual sync first: while the model still follows the project its root is the
+    # project tree, so setName() there would rename the QgsMapLayer itself.
+    _legend_sync(lg, False)
     node = None
     for ch in lg.model().rootGroup().children():
         if ch.name() == target:
             node = ch
             break
     if node is None:
-        raise ValueError('legend has no layer named ' + str(target))
+        _rows = [ch.name() for ch in lg.model().rootGroup().children()]
+        raise ValueError('legend has no row named ' + str(target) + '; rows are ' + str(_rows))
     node.setName(txt)
 elif op == 'remove':
     targets = P.get('layers') or []
@@ -1769,9 +2155,13 @@ mode = (P.get('align') or 'left').lower()
 idxs = P.get('indexes') or []
 items = [it for it in lay.items() if isinstance(it, QgsLayoutItem)]
 if idxs:
-    sel = [items[i] for i in idxs if 0 <= i < len(items)]
+    _bad = [i for i in idxs if not (0 <= i < len(items))]
+    if _bad:
+        raise IndexError('no item at index(es) %s - action=info lists %d items'
+                         % (', '.join(str(i) for i in _bad), len(items)))
+    sel = [items[i] for i in idxs]
 else:
-    sel = [it for it in items if it.type() not in (65648, 65606)]
+    sel = [it for it in items if not _is_page(it) and it.type() not in (65648, 65606)]
 if not sel:
     raise ValueError('no items to align')
 rects = [(it.positionWithUnits().x(), it.positionWithUnits().y(),
@@ -1793,13 +2183,15 @@ elif mode == 'bottom':
     for it, r in zip(sel, rects):
         it.attemptMove(QgsLayoutPoint(r[0], tgt - r[3], MM()))
 elif mode == 'center_h':
-    c = sum(r[1] + r[3] / 2.0 for r in rects) / len(rects)
-    for it, r in zip(sel, rects):
-        it.attemptMove(QgsLayoutPoint(r[0], c - r[3] / 2.0, MM()))
-elif mode == 'center_v':
+    # centre horizontally: same x centre for every item
     c = sum(r[0] + r[2] / 2.0 for r in rects) / len(rects)
     for it, r in zip(sel, rects):
         it.attemptMove(QgsLayoutPoint(c - r[2] / 2.0, r[1], MM()))
+elif mode == 'center_v':
+    # centre vertically: same y centre for every item
+    c = sum(r[1] + r[3] / 2.0 for r in rects) / len(rects)
+    for it, r in zip(sel, rects):
+        it.attemptMove(QgsLayoutPoint(r[0], c - r[3] / 2.0, MM()))
 elif mode == 'distribute_h':
     sel.sort(key=lambda it: it.positionWithUnits().x())
     if len(sel) > 2:
@@ -1822,18 +2214,33 @@ result = {'layout': lay.name(), 'mode': mode, 'items': len(sel)}`,
 
 const MAP_BODY = {
   render: `
-w = int(P.get('width') or 800); h = int(P.get('height') or 600)
+# Clamp: a typo like width=200000 would try a 200k-pixel image and die in RAM.
+w = max(64, min(int(P.get('width') or 800), 4096)); h = max(64, min(int(P.get('height') or 600), 4096))
 import base64, tempfile
 ms = QgsMapSettings()
 _lay_name = P.get('layer')
 _lay = L(_lay_name) if _lay_name else None
-ms.setLayers([_lay] if _lay is not None else [l for l in prj.layerTreeRoot().layerOrder()])
+_root = prj.layerTreeRoot()
+def _shown(_l):
+    # A layer hidden in the tree is not on the canvas, so it must not be in the picture.
+    _n = _root.findLayer(_l.id())
+    return _n is None or bool(_n.isVisible())
+if _lay is not None:
+    _vis = [_lay]
+else:
+    _vis = [l for l in _root.layerOrder() if _shown(l)]
+if not _vis:
+    raise ValueError('nothing to render: every layer is hidden - turn one on with'
+                     ' qgis_layer action=visibility visible=true, or name one with layer=<name>')
+ms.setLayers(_vis)
 ms.setDestinationCrs(prj.crs())
 _e = _prj_extent()
 if _lay is not None:
-    # one named layer: frame it, otherwise the extent of every leftover layer decides the view
+    # one named layer: frame it in the project CRS, not in the layer's own one
     _le = _lay.extent()
     if _le.width() > 0 or _le.height() > 0:
+        if _lay.crs().isValid() and _lay.crs() != prj.crs():
+            _le = QgsCoordinateTransform(_lay.crs(), prj.crs(), prj).transformBoundingBox(_le)
         _e = _le
 if _e is None:
     raise RuntimeError('project has no layer extent to render: load a layer first, or pass extent=[xmin,ymin,xmax,ymax] (or xmin..ymax) to frame a fixed box - qgis_layer action=list shows what is loaded')
@@ -1854,10 +2261,12 @@ p = QPainter(img)
 QgsMapRendererCustomPainterJob(ms, p).renderSynchronously()
 p.end()
 fd, path = tempfile.mkstemp(suffix='.png'); os.close(fd)
-img.save(path, 'PNG')
+if not img.save(path, 'PNG') or not os.path.exists(path):
+    raise RuntimeError('could not write the render to ' + path + ' (out of disk space?)')
 result = {'width': w, 'height': h, 'size_bytes': os.path.getsize(path),
           'image_path': _publish(path, 'png'),
-          'hint': '使用 read_image 工具查看该图片路径'}`,
+          'layers': [l.name() for l in _vis],
+          'hint': 'read_image the image_path'}`,
   set_extent: `
 _require_gui('set_extent')
 canvas = list(iface.mapCanvases())[0] if iface is not None else None
@@ -2165,6 +2574,9 @@ except TypeError:
                             rl.rasterUnitsPerPixelY(), prefix, band, stats)
     res = None
 res = zs.calculateStatistics(None)
+if res != 0:
+    raise RuntimeError('zonal statistics failed (result %s); the output fields would hold the'
+                       ' previous run \'s numbers, so nothing was written' % res)
 flds = [f.name() for f in vl.fields() if f.name().startswith(prefix)]
 idx = [vl.fields().indexOf(n) for n in flds]
 agg = {}
@@ -2411,10 +2823,27 @@ export function allowRefusal(tool, action, args, allowPaths, allowAlgorithms) {
       `(${parsePatterns(allowAlgorithms).join(', ')}). Ask the user (ask_user_question) to add it ` +
       'in Settings, or run one that is listed; QGIS_LIVE_ALLOW_ALGORITHMS sets the same rule.'
   }
+  // A batch carries one algorithm per item, so the top-level check is not enough.
+  if (args && Array.isArray(args.runs)) {
+    for (const one of args.runs) {
+      const id = one && typeof one === 'object' ? one.algorithm : null
+      if (id && !algorithmAllowed(id, allowAlgorithms)) {
+        return `${label}: algorithm "${id}" is not on this session's allowlist ` +
+          `(${parsePatterns(allowAlgorithms).join(', ')}). Ask the user (ask_user_question) to add it ` +
+          'in Settings, or run one that is listed; QGIS_LIVE_ALLOW_ALGORITHMS sets the same rule.'
+      }
+    }
+  }
   const targets = []
   if (args && typeof args.path === 'string') targets.push(args.path)
   if (args && typeof args.output === 'string') targets.push(args.output)
-  if (args && Array.isArray(args.paths)) targets.push(...args.paths)
+  if (args && Array.isArray(args.paths)) {
+    // `paths[]` may be file names or {path, name, crs_file} objects.
+    for (const one of args.paths) {
+      const p = typeof one === 'string' ? one : one && one.path
+      if (typeof p === 'string') targets.push(p)
+    }
+  }
   for (const one of targets) {
     if (!pathAllowed(one, allowPaths)) {
       return `${label}: "${one}" is outside the directories this session may write ` +
@@ -2472,6 +2901,11 @@ export const REQUIRED_ARGS = {
   'qgis_layout:add_item': [['layout_name', 'layout'], ['kind']],
   'qgis_layout:update_item': [['layout_name', 'layout'], ['index', 'uuid']],
   'qgis_analysis:run': [['algorithm']],
+  'qgis_layout:export_atlas': [['layout_name', 'layout', 'layouts']],
+  'qgis_layout:align': [['layout_name', 'layout'], ['align']],
+  'qgis_layout:legend_edit': [['layout_name', 'layout'], ['op']],
+  'qgis_feature:select_by_location': [['layer', 'layers'], ['source_layer']],
+  'qgis_layer:raster_style': [['layer', 'layers']],
 };
 
 // Parameters that a batch list supplies per item, so the top-level argument is
@@ -2501,11 +2935,19 @@ export function checkRequired(tool, action, a) {
 // Shape rules a batch item can violate. A batch runs item by item, so an item that
 // fails halfway leaves the earlier ones behind; the model retries and duplicates them.
 // These checks run before the round-trip, so a malformed batch changes nothing.
+const KINDS = new Set(['map', 'legend', 'scalebar', 'north_arrow', 'text', 'rect',
+  'swatch', 'graticule', 'table']);
+
 const PREFLIGHT = {
   'qgis_layout:add_item': (item, i) => {
     const it = typeof item === 'string' ? { kind: item } : item || {};
     const kind = String(it.kind ?? '');
     const at = `item ${i + 1}`;
+    // A batch runs item by item: an unknown kind used to add every earlier item and then
+    // fail, so the caller saw an error while half the rows were already on the page.
+    if (!KINDS.has(kind)) {
+      return `${at}: unknown kind "${kind}" - one of ${[...KINDS].join(', ')}`;
+    }
     if (kind === 'scalebar' && (it.width != null || it.height != null)) {
       return `${at}: kind=scalebar sizes itself from the linked map (segments/units_per_segment) — drop width/height`;
     }
@@ -2550,9 +2992,18 @@ export function batchItems(args, spec) {
   const fmts = Array.isArray(args?.formats) && args.formats.length ? args.formats : null;
   if (!fmts) return raw.slice();
   const out = [];
+  // One explicit `path` cannot hold two formats: tag it per format, the same way the
+  // payload does when it loops by itself (a PDF in sheet.png is a trap).
+  const tag = (p, f) => {
+    const m = /^(.*?)(\.[^./\\]+)?$/.exec(String(p));
+    const stem = m ? m[1] : String(p);
+    return stem + '-' + f + '.' + f;
+  };
+  const shared = fmts.length > 1 && typeof args?.path === 'string' && args.path ? args.path : null;
   for (const it of raw) {
     for (const f of fmts) {
-      out.push(typeof it === 'string' ? { [spec.assign]: it, format: f } : { ...it, format: f });
+      const extra = shared ? { format: f, path: tag(shared, f) } : { format: f };
+      out.push(typeof it === 'string' ? { [spec.assign]: it, ...extra } : { ...it, ...extra });
     }
   }
   return out;
@@ -2865,10 +3316,23 @@ export function registerConsolidatedTools(deps) {
   // Exporting a real layout at 200+ dpi legitimately takes longer than the 10 s main-thread
   // default; without a bigger budget the agent escapes to a hand-written .py and a second
   // QGIS process, which is exactly what we do not want.
-  const HEAVY_ACTIONS = new Set(['qgis_layout:export', 'qgis_layout:export_atlas', 'qgis_analysis:run']);
+  // Anything that can legitimately run past the 6 s default budget for one pyeval:
+  // rendering, Processing, and writing a whole layer out. zonal_stats and reclassify
+  // run Processing too, so they get the same allowance as a plain run.
+  const HEAVY_ACTIONS = new Set(['qgis_layout:export', 'qgis_layout:export_atlas',
+    'qgis_analysis:run', 'qgis_analysis:zonal_stats', 'qgis_analysis:reclassify',
+    'qgis_layer:export', 'qgis_layer:export_table', 'qgis_project:save_as',
+    'qgis_project:open']);
   // Tools whose writes change project structure (layers, layouts, items). The plugin
   // keeps the snapshots in its interpreter namespace, so they survive between calls.
-  const SNAP_TOOLS = new Set(['qgis_project', 'qgis_layer', 'qgis_layout']);
+  const SNAP_ACTIONS = new Set([
+    // Not qgis_project:open - undoing an open would strip the project that was opened.
+    'qgis_layer:add', 'qgis_layer:create', 'qgis_layer:remove', 'qgis_layer:reproject',
+    'qgis_analysis:run', 'qgis_analysis:reclassify',
+    'qgis_layout:create', 'qgis_layout:add_item', 'qgis_layout:update_item',
+    'qgis_layout:align', 'qgis_layout:legend_edit',
+  ]);
+  // A nested mutating call must not inherit the outer lease as its own to restore.
   const call = async (body, args, exec, opts, tool) => {
     // args may be frozen — work on a shallow copy.
     const a = args ? { ...args } : {};
@@ -2904,8 +3368,10 @@ export function registerConsolidatedTools(deps) {
     const action = String(a.action ?? '');
     // Every project-mutating call first records what the project looked like, so
     // `qgis_project action=undo` can put the structure back. One pyeval, no extra round trip.
-    const snapshotted = tool && SNAP_TOOLS.has(tool) && action !== 'undo'
-      && !READ_ONLY_ACTIONS.has(tool + ':' + action);
+    // Only an action that can add, remove or move something is worth a snapshot: an
+    // export or a colour change used to consume one, so the next undo reported success
+    // while reverting nothing.
+    const snapshotted = SNAP_ACTIONS.has(tool + ':' + action);
     const guard = snapshotted ? `_snap_take(${JSON.stringify(`${tool} ${action}`)})\n` : '';
     const code = preludeFor(a) + guard + payload;
     const budget = HEAVY_ACTIONS.has(tool + ':' + action) ? 120 : undefined;

@@ -38,6 +38,7 @@ import hmac
 import io
 import itertools
 import json
+import math
 import os
 import queue
 import re
@@ -127,6 +128,22 @@ class MainThreadTimeout(BaseException):
     """
 
 
+def clear_async_exc(tid=None):
+    """Drop an interrupt a watchdog armed for this thread but nobody consumed.
+
+    A timer can fire in the microseconds between ``fn()`` returning and
+    ``timer.cancel()``. The armed exception then surfaces at the *next* Python
+    bytecode, which is unrelated work - typically the following command, whose
+    error message would then blame the wrong call. Clearing at the top of every
+    poll removes that class of cross-call contamination.
+    """
+    import ctypes
+
+    target = threading.get_ident() if tid is None else tid
+    with contextlib.suppress(Exception):
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(target), None)
+
+
 def _run_with_deadline(fn, seconds):
     """Run fn() here, but interrupt it when it overruns *seconds*.
 
@@ -139,8 +156,11 @@ def _run_with_deadline(fn, seconds):
     import ctypes
 
     tid = threading.get_ident()
+    armed = {"live": True}
 
     def _fire():
+        if not armed["live"]:
+            return
         ctypes.pythonapi.PyThreadState_SetAsyncExc(
             ctypes.c_ulong(tid), ctypes.py_object(MainThreadTimeout))
 
@@ -156,6 +176,7 @@ def _run_with_deadline(fn, seconds):
     try:
         return fn()
     finally:
+        armed["live"] = False
         timer.cancel()
 
 
@@ -212,10 +233,13 @@ class WriteGate:
                     self._ttl = max(5.0, float(ttl))
                 except Exception:  # nosec B110  # keep the previous ttl
                     pass
+            # `already` says the same owner held it: the caller must not release
+            # it on the way out, or an outer call loses its lease mid-flight.
+            already = bool(self._owner) and self._owner == (owner or "unknown")
             self._owner = owner or "unknown"
             self._since = time.monotonic()
             self._reason = reason or ""
-            return {"ok": True, "busy": False, **self._snapshot()}
+            return {"ok": True, "busy": False, "already": already, **self._snapshot()}
 
     def release(self, owner=None):
         with self._lock:
@@ -229,12 +253,24 @@ class WriteGate:
 
 
 def _to_jsonable(v):
-    if v is None or isinstance(v, (bool, int, float, str)):
+    if v is None or isinstance(v, (bool, int, str)):
         return v
+    if isinstance(v, float):
+        # NaN and Infinity are not JSON: json.dumps writes them bare and the client's
+        # parser rejects the whole line, so one stray median kills the reply.
+        return v if math.isfinite(v) else None
     if isinstance(v, dict):
         return {str(k): _to_jsonable(x) for k, x in v.items()}
     if isinstance(v, (list, tuple, set)):
         return [_to_jsonable(x) for x in v]
+    # numpy scalars, numpy bools and decimal values stringify as "np.float64(1.5)";
+    # their Python scalar is what the caller meant.
+    item = getattr(v, "item", None)
+    if callable(item):
+        try:
+            return _to_jsonable(item())
+        except Exception:
+            pass
     return repr(v)
 
 
@@ -593,12 +629,12 @@ class Heartbeat(threading.Thread):
         # captured reference would report the empty dict forever.
         self._busy_provider = busy_provider
         self._stats = stats
-        self._stop = threading.Event()
+        self._stop_beat = threading.Event()
 
     def run(self):
-        while not self._stop.is_set():
+        while not self._stop_beat.is_set():
             self.beat()
-            self._stop.wait(1.0)
+            self._stop_beat.wait(1.0)
 
     def beat(self):
         try:
@@ -622,7 +658,7 @@ class Heartbeat(threading.Thread):
             pass
 
     def stop(self):
-        self._stop.set()
+        self._stop_beat.set()
 
 
 class _Waker(QObject):
@@ -738,6 +774,9 @@ class LiveDriver:
             def _reply_once(obj, _box=box, _done=done):
                 _box["reply"] = obj
                 _done.set()
+            # A watchdog from an earlier call may have fired after that call had already
+            # answered; consume it before the next command so it cannot blame the wrong call.
+            clear_async_exc()
             try:
                 async_pending = self._handle(cmd, reply=_reply_once) == "async"
             except Exception:
@@ -752,9 +791,13 @@ class LiveDriver:
         # If the file is recreated, offset may exceed the real size and skip lines, so fix it up
         if os.path.getsize(self.cmd_path) < self.offset:
             self.offset = 0
-        with open(self.cmd_path, "r", encoding="utf-8") as f:
-            f.seek(self.offset)
-            data = f.read()
+        try:
+            with open(self.cmd_path, "r", encoding="utf-8") as f:
+                f.seek(self.offset)
+                data = f.read()
+        except Exception as exc:  # a deleted/rotated file must not abort the timer slot
+            self.stats["last_error"] = "command file unreadable: %s" % exc
+            return
         # Processing a partial line while the client is writing causes JSONDecodeError
         # and command loss, so only process newline-terminated lines and
         # leave an unfinished tail in place (offset does not advance) for the next poll
@@ -819,7 +862,7 @@ class LiveDriver:
                 _audited({"id": cmd.get("id"), "lock_busy": True, **got,
                           "error": f"write lease is held by {got.get('owner')} for {held_s}s"})
                 return
-            held = str(lease["owner"])
+            held = None if got.get("already") else str(lease["owner"])
         try:
             return self._dispatch(cmd, _audited)
         except Exception:
@@ -1034,7 +1077,9 @@ class LiveDriver:
                    "and was interrupted, so the QGIS instance stays usable. "
                    "Split the work into submit_qgis_async tasks[] shards, or import the "
                    "same script and call it through execute_qgis_sync in smaller steps."})
-        except Exception:
+        except BaseException:
+            # sys.exit() raises SystemExit, which is not an Exception: letting it
+            # escape the timer slot used to take the whole QGIS process down.
             reply({"id": cid, "error": traceback.format_exc()})
 
     def _pyeval_async(self, cid, code, reply):
@@ -1217,6 +1262,10 @@ class LiveDriver:
         for entry, it in zip(started, items):
             fut = pool.submit(_run, entry["task_id"], str(it.get("code")))
             _GROUP_FUTURES[entry["task_id"]] = fut
+            # Drop the future when it settles: a long session used to keep every
+            # shard it ever ran, so the dict grew for as long as QGIS stayed up.
+            fut.add_done_callback(
+                lambda _f, _tid=entry["task_id"]: _GROUP_FUTURES.pop(_tid, None))
         pool.shutdown(wait=False)
         return started
 

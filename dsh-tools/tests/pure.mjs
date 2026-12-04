@@ -54,9 +54,12 @@ async function fails(name, fn, pattern) {
 // ---------- transport: what the model asked for -> what the plugin receives
 await ok('pyeval endpoint carries the code and its budget', () => {
   assert.deepEqual(routeToCommand('/api/pyeval', { code: '1 + 1' }),
-    { type: 'pyeval', code: '1 + 1', timeout: undefined })
+    { type: 'pyeval', code: '1 + 1', timeout: undefined, lock: undefined })
   assert.deepEqual(routeToCommand('/api/pyeval', { code: 'x', timeout: 120 }),
-    { type: 'pyeval', code: 'x', timeout: 120 })
+    { type: 'pyeval', code: 'x', timeout: 120, lock: undefined })
+  // The file channel used to drop the lease: a write through it skipped the write lock.
+  assert.deepEqual(routeToCommand('/api/pyeval', { code: 'x', lock: { owner: 'a', ttl: 5 } }).lock,
+    { owner: 'a', ttl: 5 })
 })
 await ok('write_lock endpoint keeps op/owner/ttl', () => {
   const got = routeToCommand('/api/write_lock', { op: 'acquire', owner: 'a', ttl: 120 })
@@ -207,6 +210,18 @@ await ok('layout exports cross layouts with formats', () => {
     { key: 'layouts', assign: 'layout', formats: true })
   assert.deepEqual(out, [{ layout: 'A', format: 'png' }, { layout: 'A', format: 'pdf' }])
 })
+await ok('one path and two formats get one file each', () => {
+  // Two formats used to write the same `path`, so the PDF landed in sheet.png and the
+  // PNG was gone. The batch split has to rename the file per format.
+  const out = batchItems({ layouts: ['A'], formats: ['png', 'pdf'], path: 'C:/tmp/sheet.png' },
+    { key: 'layouts', assign: 'layout', formats: true })
+  assert.deepEqual(out.map((x) => x.path), ['C:/tmp/sheet-png.png', 'C:/tmp/sheet-pdf.pdf'])
+  assert.deepEqual(out.map((x) => x.format), ['png', 'pdf'])
+  const one = batchItems({ layouts: ['A'], formats: ['png'], path: 'C:/tmp/sheet.png' },
+    { key: 'layouts', assign: 'layout', formats: true })
+  assert.deepEqual(one.map((x) => x.path), [undefined], 'one format keeps the path as asked')
+})
+
 await ok('an empty list means a single call, not zero calls', () => {
   assert.equal(batchItems({ layers: [] }, { key: 'layers', assign: 'layer' }), null)
 })
@@ -592,9 +607,24 @@ await ok('a project write can be undone', () => {
   assert.match(src, /ring\.append\(\{'label': str\(label\), 'at': time\.time\(\), 'state': _snap_state\(\)\}\)/, 'a snapshot keeps its label and time')
   assert.match(src, /del ring\[:-10\]/, 'the ring keeps the last ten states')
   assert.match(src, /const guard = snapshotted \? `_snap_take\(/, 'a mutating call records before it writes')
-  assert.match(src, /&& !READ_ONLY_ACTIONS\.has\(tool \+ ':' \+ action\)/, 'reads are not recorded')
-  assert.match(src, /'not_undone': 'feature, attribute and style edits are not reverted/, 'undo says what it cannot restore')
+  assert.match(src, /const snapshotted = SNAP_ACTIONS\.has\(tool \+ ':' \+ action\)/, 'only the listed project writes are recorded')
+  for (const act of ['open', 'create', 'add_item', 'legend_edit']) {
+    assert.ok(src.includes(act), `a structural write is in the list: ${act}`)
+  }
+  const snap = src.slice(src.indexOf('const SNAP_ACTIONS'), src.indexOf('const call = async'))
+  assert.ok(snap.includes("'qgis_layout:add_item'") && snap.includes("'qgis_layer:remove'"), 'the destructive writes are recorded')
+  assert.ok(!snap.includes('qgis_layer:export') && !snap.includes('qgis_layer:classify'), 'an export or a restyle is not recorded')
+  assert.match(src, /'not_undone': \('feature, attribute, style, CRS and visibility edits are not reverted/, 'undo says what it cannot restore')
   assert.match(src, /enum: \['info', 'open', 'save', 'save_as', 'set_crs', 'undo'\]/, 'undo is a documented action')
+})
+
+// CRLF crept in twice from an editor and silently broke a regex assertion; the sources
+// are LF and stay that way.
+await ok('the sources are LF, not CRLF', () => {
+  for (const rel of ['../tools.js', '../index.js', '../client.js', '../../qgis-plugin/live_driver.py']) {
+    const raw = fs.readFileSync(new URL(rel, import.meta.url))
+    assert.ok(!raw.includes(0x0d), `${rel} has no carriage return`)
+  }
 })
 
 // The plugin repository rejects a version for a name that is used and never

@@ -376,22 +376,16 @@ window.__ModuleLoader__.load({
       // Every control writes immediately: a settings page that needs a Save
       // button makes people think the toggle did nothing.
       async function push(patch) {
-        const next = {
-          dock: !!form.dock,
-          headless: !!form.headless,
-          scope: form.scope,
-          qgisRoot: form.qgisRoot,
-          allowPaths: form.allowPaths,
-          allowAlgorithms: form.allowAlgorithms,
-          ...patch,
-        }
-        setForm(next)
+        // Send only what the user changed. The POST merges into the stored config,
+        // so a full-form body used to write this page's defaults over a config that
+        // had never loaded - one click could silently reset scope and allow lists.
+        setForm((f) => ({ ...f, ...patch }))
         setSaving(true); setMsg(null); setErr(null)
         try {
           const r = await fetch('/api/dsh-qgis-driver/config', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(next),
+            body: JSON.stringify(patch),
           })
           const b = await r.json().catch(() => ({}))
           if (r.ok && b.ok !== false) {
@@ -400,6 +394,23 @@ window.__ModuleLoader__.load({
           } else {
             setErr('保存失败：' + (b && b.error ? b.error : ('HTTP ' + r.status)))
             if (typeof b.detectedRoot === 'string') setDetectedRoot(b.detectedRoot)
+            // The rejected value must not stay in the form: every later save would
+            // re-send it and fail the same way. Re-read what is actually stored.
+            try {
+              const rc = await fetch('/api/dsh-qgis-driver/config')
+              if (rc.ok) {
+                const c = await rc.json()
+                setForm({
+                  dock: !!c?.dock,
+                  headless: c?.headless !== false,
+                  scope: typeof c?.scope === 'string' ? c.scope : 'write',
+                  qgisRoot: typeof c?.qgisRoot === 'string' ? c.qgisRoot : '',
+                  allowPaths: typeof c?.allowPaths === 'string' ? c.allowPaths : '',
+                  allowAlgorithms: typeof c?.allowAlgorithms === 'string' ? c.allowAlgorithms : '',
+                })
+                setRootDraft(typeof c?.qgisRoot === 'string' ? c.qgisRoot : '')
+              }
+            } catch { /* keep the message; the next reload will fix the form */ }
           }
         } catch (e) {
           setErr(e && e.message ? e.message : String(e))

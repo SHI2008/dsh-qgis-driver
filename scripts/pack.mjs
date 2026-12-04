@@ -11,7 +11,7 @@
 
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -68,11 +68,16 @@ function walk(dir, out = []) {
 }
 
 function archive(outFile, cwd, entries) {
-  rmSync(outFile, { force: true });
-  const r = spawnSync('tar', ['-a', '-c', '-f', outFile, ...entries], { cwd, encoding: 'utf8' });
+  // Build beside the target and rename on success: deleting the old artifact
+  // first means a failed tar leaves the release with neither file.
+  const partial = `${outFile}.partial`;
+  rmSync(partial, { force: true });
+  const r = spawnSync('tar', ['-a', '-c', '-f', partial, ...entries], { cwd, encoding: 'utf8' });
   if (r.status !== 0) {
+    rmSync(partial, { force: true });
     throw new Error(`tar failed for ${basename(outFile)}: ${r.stderr || r.error}`);
   }
+  renameSync(partial, outFile);
   const bytes = statSync(outFile).size;
   console.log(`${relative(root, outFile)}  ${(bytes / 1024).toFixed(0)} KB`);
   return bytes;
@@ -141,7 +146,9 @@ function checkPlugin(dir) {
 
   const meta = new Map();
   for (const line of readFileSync(join(dir, 'metadata.txt'), 'utf8').split(/\r?\n/)) {
-    const m = line.match(/^([A-Za-z_]+)\s*=\s*(.*)$/);
+    // Key characters include digits on purpose: supportsQt6 sat outside the old
+    // class, so the "deprecated flag" guard below could never see it.
+    const m = line.match(/^([A-Za-z0-9_]+)\s*=\s*(.*)$/);
     if (m) meta.set(m[1], m[2].trim());
   }
   const required = ['name', 'description', 'about', 'version', 'qgisMinimumVersion', 'author', 'email', 'license'];
@@ -203,15 +210,18 @@ if (only !== 'plugin') {
 }
 
 // A short manifest: what is inside, and the hash of each archive.
+// Standard `sha256sum -c` format: hash, two spaces, file name. Annotations and
+// summary lines belong on the console - they made the file unreadable to the tool
+// RELEASE.md tells people to run.
 const lines = [];
 const wanted = [[pluginZip, 'QGIS plugin'], [bundleTgz, 'DSH bundle']].filter(([file]) => existsSync(file));
-for (const [file, label] of wanted) {
+for (const [file] of wanted) {
   const hash = createHash('sha256').update(readFileSync(file)).digest('hex');
-  lines.push(`${hash}  ${basename(file)}  (${label})`);
+  lines.push(`${hash}  ${basename(file)}`);
 }
 const pluginFiles = walk(join(stage, 'plugin', 'dsh_qgis_driver')).length;
 const bundleFiles = walk(join(stage, 'package')).length;
-lines.push('', `plugin ${pluginVersion}: ${pluginFiles} files`, `bundle ${bundleVersion}: ${bundleFiles} files`);
 writeFileSync(join(dist, 'SHA256SUMS.txt'), lines.join('\n') + '\n');
 console.log(lines.join('\n'));
+console.log(`plugin ${pluginVersion}: ${pluginFiles} files, bundle ${bundleVersion}: ${bundleFiles} files`);
 rmSync(stage, { recursive: true, force: true });
