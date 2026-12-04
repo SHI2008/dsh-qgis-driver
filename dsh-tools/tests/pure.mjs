@@ -717,3 +717,16 @@ await ok('a registry that stopped beating is dropped, not used', () => {
   assert.match(src, /const STALE_REGISTRY_S = 15/, 'with one threshold')
   assert.match(src, /heartbeatAge\(reg\.live_dir\) > STALE_REGISTRY_S/, 'stale entries are skipped')
 })
+
+await ok('the danger scope is for what cannot be undone or replayed', () => {
+  // These three were once reported as an inconsistency; they are not - deleting features,
+  // fields and layers all need the same scope, and routine edits stay in `write`.
+  for (const [tool, action] of [['qgis_feature', 'delete'], ['qgis_feature', 'field_delete'],
+                                ['qgis_layer', 'remove'], ['qgis_plugin', 'restart']]) {
+    assert.equal(requiredScope(tool, action, {}), 'danger', `${tool} ${action} stays danger`)
+  }
+  for (const [tool, action] of [['qgis_feature', 'update'], ['qgis_feature', 'field_calc'],
+                                ['qgis_layer', 'classify'], ['qgis_layout', 'export']]) {
+    assert.equal(requiredScope(tool, action, {}), 'write', `${tool} ${action} needs only write`)
+  }
+})

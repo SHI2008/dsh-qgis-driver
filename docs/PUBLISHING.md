@@ -1,5 +1,8 @@
 # 发布到 DSH 插件市场
 
+**Publishing is paused as of 2026-12-04.** The order of operations, credentials and
+traps live in `docs/RELEASING.md`; it also records the versions currently published.
+
 市场（`dshmarket`）打开时实时读取 `https://awesome-dsh-plugin.com/plugins.json`，那份数据来自
 [awesome-dsh-plugin/awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) 仓库的
 `data/plugins/*.yml`，**一个插件一个文件**。所以「上架」= 给那个仓库提一个 PR，加一个 YAML 文件；两个 README

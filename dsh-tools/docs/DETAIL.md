@@ -422,6 +422,14 @@ the scope to "danger" in the composer scope selector or in Settings; the switch 
 effect on your very next call, so retry then. Reads, renders and the audit log are never blocked.
 ```
 
+What `danger` is really for: the things that cannot be undone *and* cannot be
+replayed — deleting data or schema, replacing the open project, running arbitrary
+Python, killing the process. `feature delete`, `field delete` and `layer remove` all
+sit there (they were reported once as inconsistent; they are not — `requiredScope()`
+says `danger` for all three, and `pure.mjs` locks that in). Routine edits with a
+confirmation (`update`, `add`, `field_calc`, styling, analysis, export) stay in
+`write`, so the default scope is usable without switching.
+
 The scope is *live*: `index.js` keeps it in `liveScope`, tools read it through
 `currentScope()`, and the config endpoint calls `setLiveScope()` before it persists
 anything. Switching in the pill therefore changes the very next call — the old
