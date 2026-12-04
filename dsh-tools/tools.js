@@ -589,6 +589,9 @@ result = {'layer': l.name(), 'changed': changed, 'color': c, 'opacity': sym.opac
   classify: `
 l = L(P['layer'])
 field = P['field']
+if l.fields().indexOf(field) < 0:
+    raise ValueError('field not found: %s (fields: %s) - action=fields lists them with their types'
+                     % (field, _names(list(l.fields())) or 'none'))
 mode = P.get('mode') or 'categorized'
 colors = P.get('colors') or []
 def col(i, default):
@@ -803,6 +806,11 @@ def _sym(r):
         return QgsLineSymbol.createSimple({'color': hexc, 'width': str(r.get('width') or 0.6)})
     return QgsFillSymbol.createSimple({'color': hexc, 'outline_color': r.get('outline_color') or '#555555',
                                        'outline_width': '0.2'})
+for i, r in enumerate(rules):
+    e = QgsExpression(r.get('expression') or 'TRUE')
+    if not e.isValid():
+        raise ValueError('rule %d has an expression that does not parse: %s (%s)'
+                         % (i, r.get('expression'), e.parserErrorString().strip()))
 root_rule = QgsRuleBasedRenderer.Rule(None)
 for r in rules:
     root_rule.appendChild(QgsRuleBasedRenderer.Rule(_sym(r), 0, 0, r.get('expression') or 'TRUE', r.get('label') or ''))
@@ -1091,6 +1099,10 @@ l.commitChanges()
 result = {'layer': l.name(), 'deleted': len(fids), 'feature_count': l.featureCount()}`,
   field_add: `
 l = L(P['layer'])
+if l.fields().indexOf(P['field']) >= 0:
+    raise ValueError('field already exists: %s (fields: %s) - pick another name, or use '
+                     'action=field_calc to fill it'
+                     % (P['field'], _names(list(l.fields())) or 'none'))
 from qgis.PyQt.QtCore import QVariant as _QV
 tnames = {'string': 'String', 'integer': 'Int', 'double': 'Double', 'date': 'Date', 'datetime': 'DateTime'}
 tname = (P.get('field_type') or 'double')
@@ -1108,17 +1120,33 @@ idx = l.fields().indexOf(P['field'])
 if idx < 0:
     raise ValueError('field not found: ' + P['field'])
 from qgis.core import QgsExpression, QgsExpressionContext, QgsExpressionContextUtils
+# An expression that does not parse evaluates to NULL, so writing it straight into the field
+# empties the whole column and still reports success. Refuse it before touching a feature.
+expr = QgsExpression(P['expression'])
+if not expr.isValid():
+    raise ValueError('expression %s does not parse: %s (write it the way the field calculator '
+                     'does, e.g. "length(name) * 2")'
+                     % (P['expression'], expr.parserErrorString().strip()))
+ctx = QgsExpressionContext()
+ctx.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(l))
+expr.prepare(ctx)
 l.startEditing()
-n = 0
+n, nulls = 0, 0
 for f in l.getFeatures():
-    ctx = QgsExpressionContext()
-    ctx.appendScopes(QgsExpressionContextUtils.globalProjectLayerScopes(l))
     ctx.setFeature(f)
-    val = QgsExpression(P['expression']).evaluate(ctx)
+    val = expr.evaluate(ctx)
+    if expr.hasEvalError():
+        l.rollBack()
+        raise ValueError('expression %s failed on feature %s: %s'
+                         % (P['expression'], f.id(), expr.evalErrorString()))
+    if val is None:
+        nulls += 1
     l.changeAttributeValue(f.id(), idx, val)
     n += 1
 l.commitChanges()
-result = {'layer': l.name(), 'field': P['field'], 'updated': n}`,
+result = {'layer': l.name(), 'field': P['field'], 'updated': n}
+if nulls:
+    result['nulls'] = nulls`,
   field_delete: `
 l = L(P['layer'])
 idx = l.fields().indexOf(P['field'])
@@ -1850,24 +1878,6 @@ l = L(P['layer'])
 xf = QgsCoordinateTransform(l.crs(), canvas.mapSettings().destinationCrs(), prj)
 canvas.setExtent(xf.transformBoundingBox(l.extent())); canvas.refresh()
 result = {'layer': l.name()}`,
-  screenshot: `
-_require_gui('screenshot')
-canvas = list(iface.mapCanvases())[0] if iface is not None else None
-target = P.get('target') or 'canvas'
-if target == 'mainwindow':
-    if iface is None:
-        raise RuntimeError('no main window: needs a GUI session')
-    shot = iface.mainWindow().grab()
-elif canvas is not None:
-    shot = canvas.grab()
-else:
-    raise RuntimeError('no map canvas: needs a GUI session')
-import base64, tempfile
-fd, path = tempfile.mkstemp(suffix='.png'); os.close(fd)
-shot.save(path, 'PNG')
-result = {'target': target, 'size_bytes': os.path.getsize(path),
-          'image_path': _publish(path, 'png'),
-          'hint': '使用 read_image 工具查看该图片路径'}`,
 };
 
 const ANALYSIS_BODY = {

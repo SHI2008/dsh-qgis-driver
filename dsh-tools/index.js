@@ -170,11 +170,32 @@ function registryCandidates(startedAt = 0) {
 /** live dirs that already timed out — skipped until the process restarts. */
 const badLiveDirs = new Set()
 
+/**
+ * Seconds since this live dir last wrote a heartbeat, or Infinity when it never did.
+ * Windows recycles pids, so a stale registry can name a pid that is now an unrelated
+ * process: the heartbeat is the only honest liveness signal we own.
+ */
+function heartbeatAge(liveDir) {
+  try {
+    return (Date.now() - fs.statSync(path.join(liveDir, 'heartbeat.json')).mtimeMs) / 1000
+  } catch {
+    return Infinity
+  }
+}
+
+const STALE_REGISTRY_S = 15
+
 function findLocalLiveDir(startedAt = 0, requireGui = false) {
   for (const { p } of registryCandidates(startedAt)) {
     let reg
     try { reg = JSON.parse(fs.readFileSync(p, 'utf8')) } catch { continue }
     if (reg.pid && !pidAlive(reg.pid)) {
+      try { fs.unlinkSync(p) } catch { /* ignore */ }
+      continue
+    }
+    // Reported alive, but an instance that stopped beating is not the one to talk to:
+    // its commands.jsonl has no reader, so every call would sit until the timeout.
+    if (reg.live_dir && heartbeatAge(reg.live_dir) > STALE_REGISTRY_S) {
       try { fs.unlinkSync(p) } catch { /* ignore */ }
       continue
     }
@@ -891,7 +912,6 @@ function tidyError(input) {
     NameError: 'a name is undefined — typo, or a variable from an earlier call (calls do not share state)',
     AttributeError: 'API differs on QGIS 4 — see DETAIL.md',
     TypeError: 'argument type mismatch (numbers as numbers, booleans as true/false)',
-    ValueError: 'bad value — the message names what was expected',
     ImportError: 'module unavailable',
     ModuleNotFoundError: 'module unavailable',
     QgsNotSupportedException: 'needs a GUI session',
@@ -908,11 +928,17 @@ function tidyError(input) {
     [/could not load source layer/i, 'check layer name'],
     [/processing plugin has not been loaded/i, 'restart QGIS'],
   ]
+  // Our own validation messages already say what to do ("confirm=true required for
+  // update", "field not found: x (fields: ...) - action=fields lists them"), so adding a
+  // hint repeats the tool back to itself.
+  const selfExplaining = /\b(required|needs?|must|pass|drop|use|call|lists?|shows?|names?)\b/i.test(body)
   let hint = ''
-  for (const [re, text] of patterns) {
-    if (re.test(body) || re.test(exc)) { hint = text; break }
+  if (!selfExplaining) {
+    for (const [re, text] of patterns) {
+      if (re.test(body) || re.test(exc)) { hint = text; break }
+    }
+    if (!hint) hint = hints[type] || ''
   }
-  if (!hint) hint = hints[type] || ''
   let out = type ? `${type}: ${body}` : body
   if (hint) out += ` (${hint})`
   // 400, not 160: our own validation messages carry the fix ("... drop them") and a

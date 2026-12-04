@@ -683,7 +683,37 @@ await ok('the screenshot handler is a plain method that answers, not a static on
 await ok('a canvas action stops before it can block a headless instance', () => {
   const tools = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
   assert.match(tools, /def _require_gui\(what\):/, 'there is one guard')
-  for (const action of ['set_extent', 'zoom_to_layer', 'screenshot']) {
+  for (const action of ['set_extent', 'zoom_to_layer']) {
     assert.match(tools, new RegExp(`_require_gui\\('${action}'\\)`), `${action} asks for a window first`)
   }
+  // screenshot is answered by the plugin (it owns the window), so the bundle carries no
+  // body for it: a second implementation here is dead code that drifts.
+  assert.doesNotMatch(tools, /canvas\.grab\(\)/, 'only the plugin grabs the canvas')
+})
+
+await ok('an expression that does not parse is refused before it writes', () => {
+  const tools = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
+  // QgsExpression.evaluate() returns NULL for a broken expression, so writing it straight
+  // into a field empties the column and still reports success.
+  assert.match(tools, /if not expr\.isValid\(\):/, 'field_calc validates the expression')
+  assert.match(tools, /expression %s does not parse: %s/, 'and names the parser error')
+  assert.match(tools, /if expr\.hasEvalError\(\):[\s\S]{0,120}l\.rollBack\(\)/,
+    'a failure mid-way rolls back instead of half-filling the column')
+  assert.match(tools, /rule %d has an expression that does not parse/, 'style_rule validates too')
+})
+
+await ok('adding a field that exists says so instead of reporting success', () => {
+  const tools = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
+  assert.match(tools, /if l\.fields\(\)\.indexOf\(P\['field'\]\) >= 0:/,
+    'field_add checks the field list first')
+  assert.match(tools, /field already exists: %s \(fields: %s\)/, 'and names the field')
+})
+
+await ok('a registry that stopped beating is dropped, not used', () => {
+  const src = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  // Windows recycles pids, so "pid alive" alone can point at an unrelated process whose
+  // live dir nobody reads: every call then sits until the timeout.
+  assert.match(src, /function heartbeatAge\(liveDir\)/, 'heartbeat age is measured')
+  assert.match(src, /const STALE_REGISTRY_S = 15/, 'with one threshold')
+  assert.match(src, /heartbeatAge\(reg\.live_dir\) > STALE_REGISTRY_S/, 'stale entries are skipped')
 })
