@@ -17,6 +17,19 @@ This repository ships **two artifacts** that work together:
 The plugin is derived from [QGIS Live Harness](https://github.com/yamamoto-ryuzo/QGIS-Live-Harness)
 by yamamoto-ryuzo (GPL-3.0); see [NOTICE](NOTICE).
 
+## Why this exists
+
+DSH ships no GIS driver, and the AI/QGIS bridges on GitHub are general-purpose
+request/response wrappers: one action per round trip, no view of the live
+project, no notion of which writer owns the instance. That is why this project
+carries its own protocol instead: a command runs *inside* the QGIS process, one
+round trip returns the state the next step needs, writes take a lease and can be
+undone, and long work moves to worker shards.
+
+A written manual (Chinese) is at [docs/GUIDE.zh.md](docs/GUIDE.zh.md): motivation,
+architecture, protocol, tools, installation, workflows, performance, limits and
+troubleshooting.
+
 ## How they find each other
 
 The plugin writes `<pid>-dsh_qgis_driver.json` (host, `http_port`, `token`,
