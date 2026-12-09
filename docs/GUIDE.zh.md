@@ -188,8 +188,10 @@ QGIS 插件（live_driver.py，主线程执行）
 | `scope` | `read` / `write` / `danger`，下一次调用立即生效 |
 | `allowPaths` | 只允许写这些目录（分号/换行分隔）；空=不限制 |
 | `allowAlgorithms` | 只允许这些算法 id（空格/逗号分隔，支持 `native:*`）；空=不限制 |
-| `headless` | 是否优先无界面启动（默认是） |
-| `autostart.command` | 自管启动命令（例如自建 conda 环境） |
+| `headless` | 是否优先无界面启动（默认是；需要画布的动作会自动起有头实例） |
+| `dock` | 是否显示停靠面板（默认否，纯服务形态） |
+
+自管启动命令用环境变量 `QGIS_LIVE_AUTOSTART_CMD`（例如自建 conda 环境），它优先于内置启动器。
 
 ---
 
