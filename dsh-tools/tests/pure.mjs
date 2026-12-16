@@ -760,3 +760,12 @@ await ok('the danger scope is for what cannot be undone or replayed', () => {
     assert.equal(requiredScope(tool, action, {}), 'write', `${tool} ${action} needs only write`)
   }
 })
+
+await ok('a pack partial keeps the archive extension for the tar tool', () => {
+  // bsdtar picks zip/gzip from the last suffix. Building into `<name>.zip.partial` made it
+  // write an uncompressed tar that was then renamed over the .zip/.tgz artifact.
+  const pack = fs.readFileSync(new URL('../../scripts/pack.mjs', import.meta.url), 'utf8')
+  assert.match(pack, /extname/, 'pack imports the extension helper')
+  assert.match(pack, /const partial = `\$\{outFile\}\.partial\$\{extname\(outFile\)\}`/,
+    'the partial name ends with the real archive extension')
+})

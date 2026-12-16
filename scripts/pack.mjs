@@ -12,7 +12,7 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -69,8 +69,9 @@ function walk(dir, out = []) {
 
 function archive(outFile, cwd, entries) {
   // Build beside the target and rename on success: deleting the old artifact
-  // first means a failed tar leaves the release with neither file.
-  const partial = `${outFile}.partial`;
+  // first means a failed tar leaves the release with neither file. Keep the
+  // real extension last: BSD tar on Windows picks zip/gzip from it.
+  const partial = `${outFile}.partial${extname(outFile)}`;
   rmSync(partial, { force: true });
   const r = spawnSync('tar', ['-a', '-c', '-f', partial, ...entries], { cwd, encoding: 'utf8' });
   if (r.status !== 0) {
