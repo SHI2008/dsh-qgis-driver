@@ -12,6 +12,7 @@ import { posix, dirname } from 'node:path'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 
 const PRELUDE = `
+# __DSH_PRELUDE_BEGIN__ 2026-12
 import json, os, shutil, sys, tempfile, time, secrets, base64
 from qgis.core import (QgsProject, QgsVectorLayer, QgsRasterLayer, QgsWkbTypes,
     QgsSingleBandPseudoColorRenderer, QgsSingleBandGrayRenderer, QgsMultiBandColorRenderer,
@@ -463,6 +464,7 @@ def first_map(lay):
 
 def color(hex_value, default):
     return QColor(hex_value or default)
+# __DSH_PRELUDE_END__
 `;
 
 const PROJECT_BODY = {
@@ -2496,6 +2498,17 @@ for _n, _p in _pdefs.items():
         _bad.append('%s=%s (one of %s)' % (_n, _v, ', '.join(_opts[:8])))
 if _bad:
     raise ValueError('invalid option(s): %s; action=help %s lists every option' % ('; '.join(_bad), alg))
+_overwrite = str(mapped.get('OVERWRITE', mapped.get('overwrite', ''))).strip().lower() in ('true', '1', 'yes')
+_existing = []
+for _n in _sinks:
+    _p = mapped.get(_n)
+    if (not isinstance(_p, str) or not _p or _p == 'memory:'
+            or _p.startswith('memory:') or _sink_kind.get(_n) == 'folderDestination'):
+        continue
+    if not _overwrite and os.path.exists(_p):
+        _existing.append('%s=%s' % (_n, _p))
+if _existing:
+    raise ValueError('output path already exists: %s - nothing was run; choose a new path or delete the old file first (or pass OVERWRITE=true if the algorithm supports it)' % '; '.join(_existing))
 try:
     out = processing.run(alg, mapped)
 except Exception as e:
@@ -2548,6 +2561,9 @@ if _unwritten:
     _hints.append('returned success but wrote no file for ' + ', '.join(_unwritten)
                   + ' - pass the OUTPUT_* paths explicitly, or a memory: sink, and check action=help for '
                   + 'required options such as EXTENT_OPT/CREATION_OPTIONS')
+    if str(alg).startswith('grass:'):
+        _hints.append('GRASS algorithms can report success without output in this QGIS build - prefer the '
+                      'native: or gdal: equivalent, or check the GRASS provider/frontend installation')
 if _hints:
     result['hint'] = '; '.join(_hints)`,
   zonal_stats: `
@@ -3115,7 +3131,13 @@ export function registerConsolidatedTools(deps) {
       assertScope(activeScope(), 'execute_qgis_sync', '', args);
       // The docs promise `prj`, `P` and `_prj_extent()`; without the prelude this call
       // used to fail with `NameError: prj` and push the agent into writing its own .py.
-      return asText(await run(preludeFor({}) + String(args?.code ?? ''), exec?.signal));
+      const code = String(args?.code ?? '').replace(/^\uFEFF/, '');
+      if (/\b(?:initQgis|QgsApplication)\s*\(/.test(code)) {
+        throw new Error('execute_qgis_sync runs inside the running QGIS instance: do not call '
+          + 'initQgis()/QgsApplication() (it would start a second QGIS). Use `prj`, `iface` '
+          + 'or `QgsProject.instance()`; for a standalone script use ops_bash with the QGIS Python.');
+      }
+      return asText(await run(preludeFor({}) + code, exec?.signal));
     },
   });
 

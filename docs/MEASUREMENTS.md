@@ -38,6 +38,24 @@ main thread free. Everything found under load was a contract defect: a batch
 that half-applied, a `NameError` that killed every `add_item` except tables, a
 busy instance that got blacklisted into starting a second QGIS.
 
+## Prelude caching (2026-12-21)
+
+The tools send a 17.7 KB static PyQGIS prelude with every `execute_qgis_sync`
+call. The plugin now caches that prelude after the first call (signature is the
+cached text; only the per-call `P = ...` line is prepended), so the body is no
+longer recompiled on the GUI thread. Direct HTTP `/api/pyeval` measurements on
+one QGIS 4.4.0 headless instance, 20 calls with the same prelude and varying
+`P`:
+
+| version | median | min | max |
+| --- | --- | --- | --- |
+| before cache | 26.26 ms | - | - |
+| cached prelude | **12.97 ms** | 10.42 ms | 47.18 ms |
+| plain pyeval (no prelude) | 15.6 ms | 5.58 ms | 30.71 ms |
+
+The same call path now also forwards the write lease on `/api/pyeval` (verified
+separately: a second owner returned `lock_busy` while the first held it).
+
 ## Rejected, because the gain was not worth the risk
 
 - **Dropping the pre-call `/api/health` probe.** It costs 3.1 ms of a ~10 ms

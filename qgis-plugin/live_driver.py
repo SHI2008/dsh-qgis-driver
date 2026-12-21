@@ -119,6 +119,15 @@ DEFAULT_WRITE_TTL = 300.0
 # background shard.
 DEFAULT_EVAL_TIMEOUT = 60.0
 
+# The bundle prepends a ~17 KB shared prelude to every pyeval payload. Executing
+# it on every call costs ~6 ms (measured) and re-imports the same QGIS classes;
+# the marker lets the driver run its static definitions once per instance and
+# only re-apply the per-call `P = json.loads(...)` line afterwards.
+_PRELUDE_RE = re.compile(
+    r"# __DSH_PRELUDE_BEGIN__[ \t]*([^\n]*)\n(.*?)\n# __DSH_PRELUDE_END__\n?",
+    re.S)
+_PARAMS_LINE_RE = re.compile(r"^P = json\.loads\(.*\)$", re.M)
+
 
 class MainThreadTimeout(BaseException):
     """Raised inside the main thread when a pyeval call overruns its budget.
@@ -703,10 +712,15 @@ class LiveDriver:
         # iface/QgsProject must not be touched off the GUI thread, so
         # execution always happens inside this driver's _poll (GUI thread)
         self._queue = queue.Queue()
+        # Shared-base guard: in GUI startup the QTimer can tick while QgisApp is
+        # still constructing (shared base 1.0.4 fixed an access violation there).
+        # Headless has no iface, so it is ready immediately.
+        self._ready = False
         self.tasks = TaskRegistry()
         # in-memory counters for `status` (the audit jsonl is the durable copy)
         self.stats = {"calls": 0, "errors": 0, "last_error": None}
         self.gate = WriteGate()
+        self._prelude_sig = None
         try:
             patch_processing_run()
         except Exception as exc:  # the hook is optional; record and serve anyway
@@ -751,6 +765,15 @@ class LiveDriver:
             return {"id": cmd.get("id"), "error": f"submit timeout ({timeout}s)"}
         return box.get("reply", {"id": cmd.get("id"), "error": "no reply"})
 
+    def _app_ready(self):
+        """True once a GUI's main window is visible; headless (no iface) is ready."""
+        if self.iface is None:
+            return True
+        try:
+            return bool(self.iface.mainWindow().isVisible())
+        except Exception:  # nosec B110  # unknown means allow service
+            return True
+
     def stop(self):
         self.timer.stop()
         try:
@@ -762,6 +785,10 @@ class LiveDriver:
         self.timer.deleteLater()
 
     def _poll(self):
+        if not self._ready:
+            self._ready = self._app_ready()
+            if not self._ready:
+                return
         # Handle the in-memory queue (HTTP etc.) first
         while True:
             try:
@@ -963,6 +990,34 @@ class LiveDriver:
             # the status call itself is the running command: not worth reporting
             busy = {}
         now = time.time()
+        diag = {"qgis": "", "project": "", "crs": "", "layers": 0,
+                "layouts": 0, "providers": []}
+        try:
+            from qgis.core import Qgis, QgsProject, QgsApplication
+            prj = QgsProject.instance()
+            diag["qgis"] = str(getattr(Qgis, "QGIS_VERSION", "") or "")
+            try:
+                diag["project"] = prj.fileName() or prj.title() or ""
+            except Exception:  # nosec B110  # diagnostic only
+                pass
+            try:
+                crs = prj.crs()
+                diag["crs"] = crs.authid() if crs.isValid() else ""
+            except Exception:  # nosec B110  # diagnostic only
+                pass
+            try:
+                diag["layers"] = len(prj.mapLayers())
+                diag["layouts"] = len(prj.layoutManager().layouts())
+            except Exception:  # nosec B110  # diagnostic only
+                pass
+            try:
+                reg = QgsApplication.processingRegistry()
+                diag["providers"] = sorted(
+                    p.id() for p in reg.providers() if p.isActive())
+            except Exception:  # nosec B110  # diagnostic only
+                pass
+        except Exception:  # nosec B110  # QGIS is still starting; report what we have
+            pass
         return {
             "pid": os.getpid(),
             "plugin": __package__,
@@ -975,8 +1030,10 @@ class LiveDriver:
             "last_error": self.stats.get("last_error"),
             "busy": busy or None,
             "busy_s": round(now - busy["since"], 1) if busy.get("since") else 0.0,
+            "queued": self._queue.qsize(),
             "uptime_s": round(now - getattr(self, "_beat_t0", now), 1),
             "fonts": self._font_count(),
+            **diag,
         }
 
     def _screenshot(self, cid, cmd, reply):
@@ -1047,6 +1104,13 @@ class LiveDriver:
             reply({"id": cid, "error": explain})
             return
         self._ns.pop("result", None)
+        prelude_sig = None
+        m = _PRELUDE_RE.search(code)
+        if m:
+            prelude_sig = m.group(1).strip()
+            if self._prelude_sig == prelude_sig:
+                pm = _PARAMS_LINE_RE.search(m.group(2))
+                code = ((pm.group(0) + "\n") if pm else "") + code[m.end():]
         # A caller may ask for a longer budget for one heavy call (layout export, long
         # analysis). Clamped so a bad value can never hang the instance.
         budget = _eval_timeout()
@@ -1069,6 +1133,8 @@ class LiveDriver:
 
         try:
             res = _run_with_deadline(_run, budget)
+            if prelude_sig and self._prelude_sig != prelude_sig:
+                self._prelude_sig = prelude_sig
             reply({"id": cid, "result": _to_jsonable(res)})
         except MainThreadTimeout:
             self._ns.pop("result", None)

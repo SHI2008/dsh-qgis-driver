@@ -6,6 +6,21 @@ Versions are kept in sync with `version` in `metadata.txt`.
 ## [Unreleased]
 
 ### Fixed
+- The loopback HTTP `/api/pyeval` route now forwards the write lease too. The
+  file channel already did; without it a write sent over HTTP skipped the
+  instance-wide lease. Verified: a second owner got `lock_busy` while the first
+  held the lease, and release let the next owner in.
+- `qgis_analysis run` refuses an output path that already exists with a fixable
+  message (`nothing was run; choose a new path or delete the old file first`),
+  and the GRASS "success without files" case now points at the provider.
+- `execute_qgis_sync` strips a UTF-8 BOM before compiling and refuses
+  `initQgis()` / `QgsApplication()` with a one-line instruction instead of
+  letting a second QGIS instance be created.
+- Shared-base startup guard: the poll loop waits for a visible main window in a
+  GUI session (`_app_ready`), while headless (`iface is None`) stays ready
+  immediately. Ported from the shared base 1.0.4 changelog fix.
+- `qgis_plugin status` now reports `queued` alongside `busy`, plus the QGIS
+  version, project path/CRS, layer/layout counts and active processing providers.
 - Layer rules match again. The `_as_list` helper was deleted during a refactor
   while eight calls to it stayed, so any rule using `format`, `ext`, `provider`,
   `layer_type`, `geom`, `plugin` or `tags` raised `NameError` and no layer was
@@ -15,6 +30,13 @@ Versions are kept in sync with `version` in `metadata.txt`.
   checker reports them, and a clean report is what the upload waits on.
 
 ### Changed
+- The static PyQGIS prelude is cached in the plugin after the first call. The
+  tools still send the same 17.7 KB prelude; the plugin skips recompiling it and
+  only prepends the current `P = ...` line. Measured over HTTP `/api/pyeval`:
+  median 26.26 ms before, 12.97 ms after (`plain` 15.6 ms; 20 calls).
+- `guardExecute` aliases can target more than one real parameter (`out` →
+  `output`/`path`, `file` → `path`/`output`, `name` → `layout_name`/`name`), so
+  the same shorthand works on analysis, layer export and layout calls.
 - `supportsQt6` is gone and `qgisMaximumVersion=4.99` takes its place: the
   repository flags the old flag as deprecated for QGIS 4, where compatibility
   is decided by the maximum version alone.

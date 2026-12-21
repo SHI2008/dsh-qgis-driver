@@ -769,3 +769,90 @@ await ok('a pack partial keeps the archive extension for the tar tool', () => {
   assert.match(pack, /const partial = `\$\{outFile\}\.partial\$\{extname\(outFile\)\}`/,
     'the partial name ends with the real archive extension')
 })
+
+await ok('common parameter aliases are normalized before validation', async () => {
+  let seen = null
+  const def = fakeDef({
+    name: 'qgis_analysis',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['run'] },
+        algorithm: { type: 'string' },
+        params: { type: 'object' },
+      },
+      required: ['action'],
+    },
+    execute: async (a) => { seen = a; return 'ok' },
+  })
+  assert.equal(await guardExecute(def)({
+    action: 'run', alg: 'native:buffer', parameters: '{"DISTANCE":5}',
+  }, {}), 'ok')
+  assert.equal(seen.algorithm, 'native:buffer')
+  assert.equal(seen.parameters, undefined)
+  assert.deepEqual(seen.params, { DISTANCE: 5 })
+})
+
+await ok('the HTTP pyeval route forwards the write lease', () => {
+  const api = fs.readFileSync(new URL('../../qgis-plugin/http_api.py', import.meta.url), 'utf8')
+  assert.match(api,
+    /"type": "pyeval", "code": data\.get\("code", ""\),[\s\S]{0,180}"lock": data\.get\("lock"\)/)
+})
+
+await ok('analysis refuses existing outputs with a fixable message', () => {
+  const tools = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
+  assert.match(tools, /output path already exists: %s - nothing was run/)
+  assert.match(tools, /GRASS algorithms can report success without output/)
+})
+
+await ok('the sync escape hatch strips a BOM and refuses a second QGIS', () => {
+  const tools = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
+  assert.match(tools, /const code = String\(args\?\.code \?\? ''\)\.replace\(\/\^\\uFEFF\/, ''\)/)
+  assert.match(tools, /do not call '[\s\S]{0,120}initQgis\(\)\/QgsApplication\(\)/)
+})
+
+await ok('status reports enough to diagnose a session', () => {
+  const plugin = fs.readFileSync(new URL('../../qgis-plugin/live_driver.py', import.meta.url), 'utf8')
+  assert.match(plugin, /"providers": \[\]/)
+  assert.match(plugin, /diag\["providers"\] = sorted/)
+  assert.match(plugin, /diag\["layouts"\] = len\(prj\.layoutManager\(\)\.layouts\(\)\)/)
+})
+
+await ok('a prelude is cached once, not recompiled on every call', () => {
+  const tools = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
+  const plugin = fs.readFileSync(new URL('../../qgis-plugin/live_driver.py', import.meta.url), 'utf8')
+  assert.match(tools, /# __DSH_PRELUDE_BEGIN__[\s\S]*# __DSH_PRELUDE_END__/)
+  assert.match(plugin, /self\._prelude_sig/)
+  assert.match(plugin, /_PRELUDE_RE\.search\(code\)/)
+  assert.match(plugin, /if self\._prelude_sig == prelude_sig:[\s\S]{0,300}code = \(/)
+})
+
+await ok('the GUI startup guard waits for a visible main window', () => {
+  const plugin = fs.readFileSync(new URL('../../qgis-plugin/live_driver.py', import.meta.url), 'utf8')
+  assert.match(plugin, /def _app_ready\(self\):[\s\S]{0,160}if self\.iface is None:[\s\S]{0,80}return True/)
+  assert.match(plugin, /if not self\._ready:[\s\S]{0,160}return/)
+  assert.match(plugin, /"queued": self\._queue\.qsize\(\)/)
+})
+
+await ok('an alias can target several real parameters', async () => {
+  const seen = []
+  const def = fakeDef({
+    name: 'qgis_analysis',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['run'] },
+        algorithm: { type: 'string' },
+        output: { type: 'string' },
+        path: { type: 'string' },
+      },
+      required: ['action'],
+    },
+    execute: async (a) => { seen.push(a); return 'ok' },
+  })
+  await guardExecute(def)({ action: 'run', algorithm: 'native:buffer', out: 'a.gpkg' }, {})
+  await guardExecute(def)({ action: 'run', algorithm: 'native:buffer', path: 'b.gpkg' }, {})
+  assert.equal(seen[0].output, 'a.gpkg')
+  assert.equal(seen[0].path, undefined)
+  assert.equal(seen[1].path, 'b.gpkg')
+})

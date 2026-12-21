@@ -216,7 +216,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._api_call(data)
         elif self.path == "/api/pyeval":
             self._api_call({"type": "pyeval", "code": data.get("code", ""),
-                            "timeout": data.get("timeout")})
+                            "timeout": data.get("timeout"),
+                            "lock": data.get("lock")})
         elif self.path == "/api/pyeval_async":
             self._api_call({"type": "pyeval_async",
                             "code": data.get("code", "")})

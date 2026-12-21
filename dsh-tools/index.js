@@ -1067,6 +1067,25 @@ function explainFailure(def, action, error) {
 }
 
 /** Reject an unknown action up front and label every failure with tool+action. */
+// Common names a model reaches for that are not in the tool's schema. Each
+// alias is applied only when the target parameter exists on that tool, so a
+// real parameter is never shadowed. They keep a first call from costing a
+// round-trip; the tool body still validates every value.
+const PARAM_ALIASES = {
+  alg: 'algorithm', algorithm_id: 'algorithm',
+  parameters: 'params', algorithm_params: 'params',
+  geometryType: 'geometry_type', geom_type: 'geometry_type',
+  type: 'geometry_type',
+  item_type: 'kind',
+  item: 'items',
+  bbox: 'extent', bounds: 'extent',
+  fill_color: 'color', line_color: 'outline_color',
+  label: 'label_field',
+  file: ['path', 'output'], out: ['output', 'path'],
+  output_path: ['output', 'path'],
+  name: ['layout_name', 'name'],
+}
+
 function guardExecute(def) {
   const actions = (def.parameters && def.parameters.properties
     && def.parameters.properties.action && def.parameters.properties.action.enum) || []
@@ -1090,6 +1109,14 @@ function guardExecute(def) {
     // budget passes "layers": "roads" and "params": "{...}" as readily as the typed form; the
     // intent is unambiguous, so coerce instead of failing.
     const norm = { ...(args || {}) }
+    for (const [from, targets] of Object.entries(PARAM_ALIASES)) {
+      if (norm[from] === undefined || known.includes(from)) continue
+      const list = Array.isArray(targets) ? targets : [targets]
+      const to = list.find((t) => known.includes(t) && norm[t] === undefined)
+      if (!to) continue
+      norm[to] = norm[from]
+      delete norm[from]
+    }
     const unknown = []
     for (const [key, value] of Object.entries(norm)) {
       if (!known.includes(key)) { unknown.push(key); continue }
