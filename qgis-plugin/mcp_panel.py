@@ -9,7 +9,7 @@ configurations and the REST example.
 
 import json
 import os
-import sys
+import shutil
 
 try:
     from .mcp_tools import TOOLS
@@ -25,37 +25,31 @@ def _tr(s):
         return s
 
 
-def _python_exe():
-    """Python executable suitable for spawning the stdio shim from QGIS."""
-    name = "python.exe" if os.name == "nt" else "python"
-    seen = []
-    for base in (sys.exec_prefix, sys.base_prefix,
-                 os.path.dirname(sys.executable)):
-        if base and base not in seen:
-            seen.append(base)
-            cand = os.path.join(base, name)
-            if os.path.isfile(cand):
-                return cand
-    # QGIS installs usually have a bundled interpreter under apps/Python3xx.
-    for base in (os.environ.get("QGIS_PREFIX_PATH") or "",
-                 os.path.dirname(sys.executable)):
-        if not base:
-            continue
-        for sub in ("apps/Python312", "apps/Python311", "apps/Python310",
-                    "apps/Python3"):
-            cand = os.path.join(base, sub, name)
-            if os.path.isfile(cand):
-                return cand
-    return "python"
+def _node_exe():
+    """Node.js executable for the 10-tool MCP stdio bridge (mcp-server.mjs)."""
+    explicit = os.environ.get("QGIS_MCP_NODE", "").strip()
+    if explicit:
+        return explicit
+    for name in ("node", "node.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return "node"
 
 
 def _stdio_config(plugin_dir):
-    shim = os.path.join(plugin_dir, "mcp_stdio.py")
+    server = os.path.join(plugin_dir, "mcp-server.mjs")
+    env = {
+        "QGIS_LIVE_PLUGIN": "dsh_qgis_driver",
+        "QGIS_MCP_SCOPE": "write",
+    }
+    if os.environ.get("QGIS_LIVE_REGISTRY"):
+        env["QGIS_LIVE_REGISTRY"] = os.environ["QGIS_LIVE_REGISTRY"]
     return json.dumps(
         {"mcpServers": {"qgis-driver": {
-            "command": _python_exe(),
-            "args": [shim],
-            "env": {"QGIS_LIVE_PLUGIN": "dsh_qgis_driver"},
+            "command": _node_exe(),
+            "args": [server],
+            "env": env,
         }}},
         ensure_ascii=False, indent=2)
 
@@ -87,8 +81,20 @@ def _plugin_version(plugin_dir):
 
 
 def _tools_text():
+    here = os.path.dirname(os.path.abspath(__file__))
+    tools = None
+    for candidate in (os.path.join(here, "mcp-tools.json"),
+                      os.path.join(here, "..", "dsh-tools", "mcp-tools.json")):
+        try:
+            with open(candidate, encoding="utf-8") as f:
+                tools = json.load(f)
+            break
+        except Exception:
+            tools = None
+    if not tools:
+        tools = TOOLS
     lines = []
-    for t in TOOLS:
+    for t in tools:
         props = t.get("inputSchema", {}).get("properties", {}) or {}
         req = t.get("inputSchema", {}).get("required", []) or []
         sig = ", ".join(
@@ -116,7 +122,8 @@ def build_sections(plugin):
         "version": _plugin_version(plugin_dir),
     }
     stdio_block = ("--- " + _tr(
-        "MCP client config (stdio shim; auto-discovers this session)")
+        "MCP client config (Node stdio bridge, same 10 tools as DSH; "
+        "auto-discovers this session)")
         + " ---\n" + snippets["stdio"])
 
     if drv is None:
@@ -139,7 +146,8 @@ def build_sections(plugin):
             snippets["http"] = _http_config(port, fields["token"])
             snippets["curl"] = _curl_example(port, fields["token"])
             mcp = (
-                f"MCP (Streamable HTTP): http://127.0.0.1:{port}/mcp\n\n"
+                f"MCP (Streamable HTTP, 10 tools; Node.js 18+ on the QGIS "
+                f"host required): http://127.0.0.1:{port}/mcp\n\n"
                 + stdio_block + "\n\n--- "
                 + _tr("MCP client config (Streamable HTTP)") + " ---\n"
                 + snippets["http"])

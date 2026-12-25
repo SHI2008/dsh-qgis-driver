@@ -18,8 +18,8 @@
 > 组合使用；也可以通过内置 MCP 服务或 REST/JSONL 接口被其他客户端驱动。
 >
 > **Use it with DSH or any MCP client.** The bundle supplies the high-level
-> `qgis_*` tools; other clients can use the MCP endpoint (/mcp), the stdio shim,
-> or the REST/JSONL surface directly.
+> `qgis_*` tools; other clients get the same ten tools through the MCP endpoint
+> (/mcp) or the Node stdio bridge, and can also use the REST/JSONL surface.
 
 ## What it is
 
@@ -32,11 +32,16 @@ stdio/HTTP MCP configurations.
 - **One local service, several clients.** A file-JSONL channel plus a
   `127.0.0.1` server that speaks both REST and MCP Streamable HTTP (/mcp),
   token-authenticated with a per-session token written to a user-only registry
-  file. `mcp_stdio.py` bridges stdio MCP clients (Claude Desktop, Codex, etc.)
-  over the same file channel. There is no remote mode and no stable API key.
-- **MCP tools:** `qgis_pyeval`, `qgis_pyeval_async`, `qgis_pyeval_group`,
-  `qgis_task_status`, `qgis_task_cancel`, `qgis_screenshot`, `qgis_status`,
-  `qgis_write_lock`, `qgis_audit`.
+  file. `mcp-server.mjs` (Node.js 18+) bridges stdio MCP clients (Claude
+  Desktop, Codex, etc.) and uses the same ten `qgis_*` tool definitions as the
+  DSH bundle, so aliases, validation, permission rules (`QGIS_MCP_SCOPE`,
+  default `write`), write lease, plans and output formats match. There is no
+  remote mode and no stable API key.
+- **MCP tools (same as DSH, 10):** `execute_qgis_sync`, `submit_qgis_async`,
+  `check_qgis_task`, `qgis_project`, `qgis_layer`, `qgis_feature`,
+  `qgis_layout`, `qgis_analysis`, `qgis_map`, `qgis_plugin`. The legacy
+  low-level `mcp_stdio.py` (nine command tools) is kept for old clients; the
+  control panel now copies the Node bridge configuration.
 - **Commands:** `pyeval` (arbitrary Python on the GUI thread, optional
   `timeout`), `pyeval_group` + `task_status` / `task_cancel` (worker pools),
   `screenshot`, `write_lock` (instance write lease), `audit` (read back the
@@ -55,8 +60,9 @@ enable it in *Plugins → Manage and Install Plugins*. The client finds it throu
 `~/.qgis-live`.
 
 For an MCP client, open **Plugins → dsh-qgis-driver → MCP Control Panel** and
-copy either the stdio configuration (`mcp_stdio.py`) or the HTTP configuration
-(`http://127.0.0.1:<port>/mcp` with `Authorization: Bearer <token>`).
+copy either the stdio configuration (`mcp-server.mjs`, Node.js 18+) or the HTTP
+configuration (`http://127.0.0.1:<port>/mcp` with `Authorization: Bearer <token>`).
+Both expose the same ten tools; HTTP `/mcp` delegates to the same Node bridge.
 
 ## Layout
 
@@ -64,8 +70,8 @@ copy either the stdio configuration (`mcp_stdio.py`) or the HTTP configuration
 | --- | --- |
 | `__init__.py` | plugin entry: start the driver, publish the registry file |
 | `mcp_panel.py` | MCP control panel: status + copyable stdio/HTTP/REST configs |
-| `mcp_tools.py` | shared MCP tool catalogue (HTTP endpoint + stdio shim) |
-| `mcp_stdio.py` | standalone STDIO MCP bridge over the file channel |
+| `mcp-server.mjs`, `tools.mjs` | 10-tool MCP stdio bridge, shipped in the plugin ZIP (same as DSH) |
+| `mcp_tools.py`, `mcp_stdio.py` | legacy low-level MCP catalogue/shim (nine commands) |
 | `live_driver.py` | command loop, task registry, write lease, audit log |
 | `http_api.py` | local REST + MCP Streamable HTTP surface over the same command types |
 | `profile_store.py` | shared profile-directory resolution |

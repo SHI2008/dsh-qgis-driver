@@ -40,11 +40,12 @@ configure** — that is why the settings page has nothing to type.
 
 Non-DSH clients can drive the same service through MCP: open **Plugins →
 dsh-qgis-driver → MCP Control Panel** inside QGIS to copy the streamable HTTP
-configuration (`http://127.0.0.1:<port>/mcp`) or the stdio shim configuration
-(`qgis-plugin/mcp_stdio.py`). Tools exposed there are the plugin's live
-commands: `qgis_pyeval`, `qgis_pyeval_async`, `qgis_pyeval_group`,
-`qgis_task_status`, `qgis_task_cancel`, `qgis_screenshot`, `qgis_status`,
-`qgis_write_lock` and `qgis_audit`.
+configuration (`http://127.0.0.1:<port>/mcp`) or the Node stdio configuration
+(`mcp-server.mjs`, shipped in the plugin ZIP). Both surfaces expose the **same
+ten `qgis_*` tools as the DSH bundle**, backed by the same tool definitions and
+guards; the stdio bridge needs Node.js 18+ on the MCP client side. The legacy
+Python `mcp_stdio.py` shim (nine low-level plugin commands) remains available
+for older setups.
 
 Only `127.0.0.1` is bound, and every HTTP call carries the per-session token.
 

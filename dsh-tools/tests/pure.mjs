@@ -861,11 +861,20 @@ await ok('the plugin serves MCP over the same HTTP server', () => {
   const api = fs.readFileSync(new URL('../../qgis-plugin/http_api.py', import.meta.url), 'utf8')
   assert.match(api, /self\.path == "\/mcp"/)
   assert.match(api, /def _mcp\(self, msg\):/)
-  assert.match(api, /method == "tools\/call"/)
   assert.match(api, /"Mcp-Session-Id"/)
+  assert.match(api, /def _mcp_server_path\(\):/)
+  assert.match(api, /\[node, server\]/)
 })
 
-await ok('the stdio shim defaults to this plugin and the file channel', () => {
+await ok('the MCP stdio bridge exposes the same ten tools as the DSH bundle', () => {
+  const server = fs.readFileSync(new URL('../mcp-server.mjs', import.meta.url), 'utf8')
+  assert.match(server, /registerConsolidatedTools\(\{/)
+  assert.match(server, /tools\.mjs/)
+  assert.match(server, /--dump-tools/)
+  assert.match(server, /QGIS_MCP_SCOPE/)
+})
+
+await ok('the legacy Python stdio shim still defaults to this plugin', () => {
   const shim = fs.readFileSync(new URL('../../qgis-plugin/mcp_stdio.py', import.meta.url), 'utf8')
   assert.match(shim, /QGIS_LIVE_PLUGIN", "dsh_qgis_driver"/)
   assert.match(shim, /commands\.jsonl/)
@@ -880,6 +889,17 @@ await ok('the plugin adds an MCP control panel and keeps headless start()', () =
   assert.match(init, /addPluginToMenu\("dsh-qgis-driver"/)
   assert.match(init, /def _start\(self, base=None\):/)
   assert.match(panel, /def build_sections\(plugin\):/)
-  assert.match(panel, /mcp_stdio\.py/)
+  assert.match(panel, /mcp-server\.mjs/)
+  assert.match(panel, /mcp-tools\.json/)
   assert.match(metadata, /MCP control panel/i)
+})
+
+await ok('the MCP stdio server waits for an in-flight call before exiting on stdin close', () => {
+  const server = fs.readFileSync(new URL('../mcp-server.mjs', import.meta.url), 'utf8')
+  // HTTP /mcp runs one request per process with stdin closed immediately. Exiting on
+  // stdin 'end' before the async QGIS call answers makes tools/call return no output.
+  assert.doesNotMatch(server, /process\.stdin\.on\('end', \(\) => process\.exit\(0\)\)/)
+  assert.match(server, /let pending = 0/)
+  assert.match(server, /stdinEnded = true/)
+  assert.match(server, /pending === 0/)
 })

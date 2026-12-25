@@ -6,6 +6,14 @@ Versions are kept in sync with `version` in `metadata.txt`.
 ## [Unreleased]
 
 ### Added
+- Non-DSH MCP clients now get the **same ten `qgis_*` tools as the DSH
+  bundle**: the plugin ZIP ships `mcp-server.mjs` + `tools.mjs` (Node.js 18+)
+  and `mcp-tools.json`; Streamable HTTP `/mcp` delegates to the same bridge.
+  The MCP Control Panel now prints the Node stdio config and the 10-tool list;
+  the old Python `mcp_stdio.py` (nine low-level commands) stays as a legacy
+  fallback. `QGIS_MCP_SCOPE` defaults to `write` (`danger` unlocks raw PyQGIS
+  and async/destructive actions), with `QGIS_MCP_ALLOW_PATHS` and
+  `QGIS_MCP_ALLOW_ALGORITHMS`.
 - MCP is now built into the QGIS plugin, for clients that do not use the DSH
   bundle. The loopback HTTP server exposes Streamable HTTP at `POST /mcp`
   (initialize, ping, tools/list, tools/call; Bearer token, same loopback/token
@@ -22,6 +30,16 @@ Versions are kept in sync with `version` in `metadata.txt`.
   MCP surface and `QGIS_LIVE_TOOLS` filtering stay in sync.
 
 ### Fixed
+- Fixed `tools.js` prelude-cache name collisions: `qgis_layer list`,
+  `qgis_layout list` and `qgis_feature query` overwrote the shared `_lim`/`_names`
+  helpers with local values, so after the first cached prelude call the next
+  `qgis_layer list` failed with `TypeError: 'int' object is not callable`.
+- MCP stdio/HTTP bridge: real QGIS errors are no longer rewritten as
+  "cannot reach QGIS"; `GET` requests no longer send a JSON body (fixes
+  `check_qgis_task`), and `tidyError` now reports the innermost traceback frame.
+- `qgis_analysis help` accepts the `alg` alias for `algorithm`; `qgis_layout
+  render`/`qgis_map` and the Node MCP bridge now share the multi-target alias
+  table (`out`, `file`, `output_path`, `name`).
 - The loopback HTTP `/api/pyeval` route now forwards the write lease too. The
   file channel already did; without it a write sent over HTTP skipped the
   instance-wide lease. Verified: a second owner got `lock_busy` while the first

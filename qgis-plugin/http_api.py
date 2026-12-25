@@ -38,10 +38,11 @@ Auth:
                      Unset or "*" allows everything.
 """
 
-import base64
 import hmac
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import uuid
@@ -50,27 +51,54 @@ from urllib.parse import urlparse
 
 try:
     from .mcp_tools import (
-        PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
-        negotiate_protocol, tool_command_type, tools_for,
+        tools_for,
     )
 except ImportError:  # standalone import from a copied directory
     from mcp_tools import (
-        PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
-        negotiate_protocol, tool_command_type, tools_for,
+        tools_for,
     )
 
 
-def _content_text(value):
-    if isinstance(value, str):
-        text = value
-    else:
-        text = json.dumps(value, ensure_ascii=False, indent=2)
-    return {"content": [{"type": "text", "text": text}]}
+def _node_bin():
+    """Node.js executable for the 10-tool MCP server (mcp-server.mjs)."""
+    explicit = os.environ.get("QGIS_MCP_NODE", "").strip()
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    for name in ("node", "node.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return explicit or None
 
 
-def _content_error(message):
-    return {"content": [{"type": "text", "text": str(message)}],
-            "isError": True}
+def _mcp_server_path():
+    explicit = os.environ.get("QGIS_MCP_SERVER", "").strip()
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    here = os.path.dirname(os.path.abspath(__file__))
+    for candidate in (
+        os.path.join(here, "mcp-server.mjs"),
+        os.path.join(here, "..", "dsh-tools", "mcp-server.mjs"),
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _mcp_tools_file():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for candidate in (
+        os.path.join(here, "mcp-tools.json"),
+        os.path.join(here, "..", "dsh-tools", "mcp-tools.json"),
+    ):
+        try:
+            with open(candidate, encoding="utf-8") as f:
+                tools = json.load(f)
+            if isinstance(tools, list) and tools:
+                return tools
+        except Exception:
+            pass
+    return None
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -142,7 +170,7 @@ class _Handler(BaseHTTPRequestHandler):
         return allow is None or ctype in allow
 
     def _tools(self):
-        return tools_for(self.server.allowed)
+        return _mcp_tools_file() or tools_for(self.server.allowed)
 
     def _read_body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -276,81 +304,73 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if method == "initialize":
-            params = msg.get("params") or {}
+        node = _node_bin()
+        server = _mcp_server_path()
+        if not node or not server:
             self._json(200, {
                 "jsonrpc": "2.0", "id": mid,
-                "result": {
-                    "protocolVersion": negotiate_protocol(
-                        params.get("protocolVersion")),
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": SERVER_NAME,
-                                   "version": SERVER_VERSION},
-                    "instructions": (
-                        "Live QGIS on this machine. Call qgis_status first. "
-                        "qgis_pyeval runs PyQGIS on the GUI thread; "
-                        "qgis_screenshot needs a visible QGIS window."),
-                },
-            }, {"Mcp-Session-Id": uuid.uuid4().hex})
+                "error": {"code": -32000,
+                          "message": (
+                              "MCP tools/list and tools/call need Node.js 18+ "
+                              "(mcp-server.mjs). Install Node.js, or set "
+                              "QGIS_MCP_NODE to a Node executable and restart "
+                              "QGIS. The Python mcp_stdio.py shim remains as "
+                              "the legacy low-level fallback."),
+                          },
+            })
             return
-        if method == "ping":
-            self._json(200, {"jsonrpc": "2.0", "id": mid, "result": {}})
-            return
-        if method == "tools/list":
-            self._json(200, {"jsonrpc": "2.0", "id": mid,
-                             "result": {"tools": self._tools()}})
-            return
-        if method == "tools/call":
-            params = msg.get("params") or {}
-            result = self._mcp_tool_call(params.get("name"),
-                                         params.get("arguments") or {})
-            self._json(200, {"jsonrpc": "2.0", "id": mid, "result": result})
-            return
-        self._json(200, {
-            "jsonrpc": "2.0", "id": mid,
-            "error": {"code": -32601,
-                      "message": f"method not found: {method}"},
-        })
-
-    def _mcp_tool_call(self, name, args):
-        ctype = tool_command_type(name)
-        if ctype is None:
-            return _content_error(f"unknown tool: {name}")
-        if not self._allowed(ctype):
-            return _content_error(f"tool '{name}' disabled (QGIS_LIVE_TOOLS)")
-        if ctype == "screenshot":
-            return self._mcp_shot(args)
-        if not isinstance(args, dict):
-            return _content_error("arguments must be an object")
-        cmd = {"type": ctype, "id": f"http-{uuid.uuid4().hex[:8]}"}
-        cmd.update({k: v for k, v in args.items() if v is not None})
-        rep = self._dispatch(cmd)
-        if "error" in rep:
-            return _content_error(rep["error"])
-        return _content_text(rep.get("result"))
-
-    def _mcp_shot(self, args):
-        if not isinstance(args, dict):
-            return _content_error("arguments must be an object")
-        path = args.get("path") or os.path.join(
-            tempfile.gettempdir(), f"qgis-shot-{uuid.uuid4().hex[:8]}.png")
-        cmd = {"type": "screenshot", "path": path,
-               "id": f"http-{uuid.uuid4().hex[:8]}"}
-        if args.get("target"):
-            cmd["target"] = args["target"]
-        rep = self._dispatch(cmd)
-        if "error" in rep:
-            return _content_error(rep["error"])
+        env = os.environ.copy()
+        if os.environ.get("QGIS_MCP_NODE_ELECTRON") == "1" or \
+                "deepseek harness" in os.path.basename(node).lower():
+            env["ELECTRON_RUN_AS_NODE"] = "1"
         try:
-            with open(rep["result"], "rb") as f:
-                return {"content": [{
-                    "type": "image",
-                    "data": base64.b64encode(f.read()).decode("ascii"),
-                    "mimeType": "image/png",
-                }]}
+            budget = float(os.environ.get("QGIS_MCP_TIMEOUT_MS", "180000"))
+        except Exception:
+            budget = 180000.0
+        proc = None
+        try:
+            proc = subprocess.run(
+                [node, server],
+                input=json.dumps(msg, ensure_ascii=False) + "\n",
+                text=True, encoding="utf-8", capture_output=True,
+                timeout=max(10.0, budget / 1000.0 + 30.0), env=env)
+        except subprocess.TimeoutExpired:
+            self._json(200, {
+                "jsonrpc": "2.0", "id": mid,
+                "error": {"code": -32000,
+                          "message": "MCP server timed out (QGIS main thread busy?)"},
+            })
+            return
         except Exception as e:
-            return _content_error(repr(e))
-
+            self._json(200, {
+                "jsonrpc": "2.0", "id": mid,
+                "error": {"code": -32000,
+                          "message": f"could not start MCP server: {e!r}"},
+            })
+            return
+        lines = [line for line in (proc.stdout or "").splitlines()
+                 if line.strip()]
+        if not lines:
+            detail = (proc.stderr or "").strip()[-500:] or "no output"
+            self._json(200, {
+                "jsonrpc": "2.0", "id": mid,
+                "error": {"code": -32000,
+                          "message": f"MCP server failed: {detail}"},
+            })
+            return
+        try:
+            resp = json.loads(lines[-1])
+        except Exception as e:
+            self._json(200, {
+                "jsonrpc": "2.0", "id": mid,
+                "error": {"code": -32000,
+                          "message": f"bad MCP server response: {e!r}"},
+            })
+            return
+        headers = {}
+        if method == "initialize":
+            headers["Mcp-Session-Id"] = uuid.uuid4().hex
+        self._json(200, resp, headers)
 
 def start_http(driver, port=0, token=None, allowed=None):
     """Start the loopback HTTP server on a daemon thread; returns (httpd, port).

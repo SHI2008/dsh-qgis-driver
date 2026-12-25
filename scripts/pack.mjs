@@ -88,6 +88,22 @@ rmSync(stage, { recursive: true, force: true });
 mkdirSync(join(stage, 'plugin'), { recursive: true });
 copyTree(join(root, 'qgis-plugin'), join(stage, 'plugin', 'dsh_qgis_driver'));
 
+// The QGIS plugin is also usable by MCP clients that do not run DSH. Ship the
+// same ten tools as the DSH bundle: mcp-server.mjs imports tools.mjs next to
+// it, and mcp-tools.json lets the QGIS control panel show that exact list.
+const pluginStage = join(stage, 'plugin', 'dsh_qgis_driver');
+cpSync(join(root, 'dsh-tools', 'tools.js'), join(pluginStage, 'tools.mjs'));
+cpSync(join(root, 'dsh-tools', 'mcp-server.mjs'), join(pluginStage, 'mcp-server.mjs'));
+const dumped = spawnSync(process.execPath, [join(pluginStage, 'mcp-server.mjs'), '--dump-tools'], {
+  encoding: 'utf8',
+  env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  timeout: 30000,
+});
+if (dumped.status !== 0 || !dumped.stdout || !dumped.stdout.trim()) {
+  throw new Error(`could not dump MCP tools for the plugin: ${dumped.stderr || dumped.error || 'no output'}`);
+}
+writeFileSync(join(pluginStage, 'mcp-tools.json'), dumped.stdout.trim() + '\n');
+
 copyTree(join(root, 'dsh-tools'), join(stage, 'package'), true);
 
 // The bundle ships as a real npm package. The plugin manager installs a

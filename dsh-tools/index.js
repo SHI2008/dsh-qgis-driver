@@ -507,6 +507,11 @@ function qgisEnv(root) {
   if (!env.WEBENGINE_LIVE_DIR) {
     env.WEBENGINE_LIVE_DIR = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'qgis-live-autostart')
   }
+  // The HTTP /mcp route delegates to mcp-server.mjs (Node). In DSH the host
+  // executable is an Electron build that doubles as Node, so a QGIS started
+  // by the bundle never needs a separate Node install for MCP.
+  if (!env.QGIS_MCP_NODE) env.QGIS_MCP_NODE = process.execPath
+  if (process.versions?.electron && !env.QGIS_MCP_NODE_ELECTRON) env.QGIS_MCP_NODE_ELECTRON = '1'
   if (!env.QGIS_LIVE_PORT) env.QGIS_LIVE_PORT = '0'
   return env
 }

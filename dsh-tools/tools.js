@@ -603,8 +603,8 @@ const LAYER_BODY = {
 _all = [{'id': l.id(), 'name': l.name(), 'kind': _layer_kind(l),
          'crs': _crs_name(l),
          'feature_count': l.featureCount() if isinstance(l, QgsVectorLayer) else None} for l in prj.mapLayers().values()]
-_lim = _lim()
-result = {'count': min(len(_all), _lim), 'total': len(_all), 'truncated': len(_all) > _lim, 'layers': _all[:_lim]}`,
+_nlim = _lim()
+result = {'count': min(len(_all), _nlim), 'total': len(_all), 'truncated': len(_all) > _nlim, 'layers': _all[:_nlim]}`,
   info: `
 l = L(P['layer'])
 e = l.extent()
@@ -1218,9 +1218,9 @@ expr = P.get('expression') or ''
 req = QgsFeatureRequest()
 if expr:
     req.setFilterExpression(expr)
-_lim = max(1, int(P.get('limit') or 20))
+_nlim = max(1, int(P.get('limit') or 20))
 # One extra row tells us whether the layer holds more, without a second full scan.
-req.setLimit(_lim + 1)
+req.setLimit(_nlim + 1)
 fields = P.get('fields') or [f.name() for f in l.fields()]
 rows = []
 for f in l.getFeatures(req):
@@ -1228,10 +1228,10 @@ for f in l.getFeatures(req):
     if P.get('include_geometry'):
         d['__wkt__'] = f.geometry().asWkt()
     rows.append(d)
-_trunc = len(rows) > _lim
+_trunc = len(rows) > _nlim
 if _trunc:
-    rows = rows[:_lim]
-result = {'layer': l.name(), 'count': len(rows), 'limit': _lim, 'truncated': _trunc,
+    rows = rows[:_nlim]
+result = {'layer': l.name(), 'count': len(rows), 'limit': _nlim, 'truncated': _trunc,
           'total': int(l.featureCount()) if not expr else None, 'rows': rows}`,
   select: `
 l = L(P['layer'])
@@ -1518,8 +1518,8 @@ result = {'layer': lyr.name(), 'fields': fields, 'total': total, 'offset': offse
 const LAYOUT_BODY = {
   list: `
 _all = [l.name() for l in prj.layoutManager().layouts()]
-_lim = _lim()
-result = {'count': min(len(_all), _lim), 'total': len(_all), 'truncated': len(_all) > _lim, 'layouts': _all[:_lim]}`,
+_nlim = _lim()
+result = {'count': min(len(_all), _nlim), 'total': len(_all), 'truncated': len(_all) > _nlim, 'layouts': _all[:_nlim]}`,
   create: `
 name = P['layout_name']
 lm = prj.layoutManager()
@@ -1946,13 +1946,13 @@ _layout_name = P.get('layout_name') or P.get('layout')
 if not _layout_name:
     # One argument should be enough when the answer is obvious; with several layouts
     # a silent pick would export the wrong one, so the error names them instead.
-    _names = [x.name() for x in prj.layoutManager().layouts()]
-    if not _names:
+    _lnames = [x.name() for x in prj.layoutManager().layouts()]
+    if not _lnames:
         raise ValueError('no print layout in this project yet - create one with action=create layout_name=<name>')
-    if len(_names) > 1:
+    if len(_lnames) > 1:
         raise ValueError('this project has %d layouts (%s) - pass layout=<name> or layouts=[...]'
-                         % (len(_names), ', '.join(_names)))
-    _layout_name = _names[0]
+                         % (len(_lnames), ', '.join(_lnames)))
+    _layout_name = _lnames[0]
 P['layout_name'] = _layout_name
 lay = LAYOUT(_layout_name)
 

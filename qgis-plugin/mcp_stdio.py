@@ -22,13 +22,11 @@ import time
 
 try:
     from mcp_tools import (
-        PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION, TOOLS,
-        negotiate_protocol,
+        SERVER_NAME, SERVER_VERSION, TOOLS, negotiate_protocol,
     )
 except ImportError:  # imported as part of the plugin package
     from .mcp_tools import (
-        PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION, TOOLS,
-        negotiate_protocol,
+        SERVER_NAME, SERVER_VERSION, TOOLS, negotiate_protocol,
     )
 
 REG_DIR = os.environ.get(
