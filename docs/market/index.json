@@ -27,11 +27,12 @@
       },
       "versions": [
         {
-          "version": "0.1.93-rc",
-          "publishTimestamp": 1795759887,
+          "version": "0.1.100-rc",
+          "publishTimestamp": 1798205565,
           "source": {
-            "type": "npm",
-            "registry": "https://registry.npmjs.org"
+            "type": "git",
+            "url": "https://github.com/SHI2008/dsh-qgis-driver",
+            "commit": "4f4ccbf9f2eaf1381bfec970e5bfb3160a21273c"
           }
         }
       ]
