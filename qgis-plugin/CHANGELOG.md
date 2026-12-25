@@ -5,6 +5,22 @@ Versions are kept in sync with `version` in `metadata.txt`.
 
 ## [Unreleased]
 
+### Added
+- MCP is now built into the QGIS plugin, for clients that do not use the DSH
+  bundle. The loopback HTTP server exposes Streamable HTTP at `POST /mcp`
+  (initialize, ping, tools/list, tools/call; Bearer token, same loopback/token
+  rules as REST), and `mcp_stdio.py` bridges stdio MCP clients over the live
+  file channel. Nine tools mirror the plugin command surface: `qgis_pyeval`,
+  `qgis_pyeval_async`, `qgis_pyeval_group`, `qgis_task_status`,
+  `qgis_task_cancel`, `qgis_screenshot` (returns an MCP image), `qgis_status`,
+  `qgis_write_lock`, `qgis_audit`.
+- Added the **MCP Control Panel** under Plugins > dsh-qgis-driver (also opened
+  once on first enable in a GUI session): session status, copy-ready stdio and
+  Streamable HTTP MCP configs, REST example, tool table, and registry/token
+  fields. Headless `_start(base=None)` and the DSH tool path are unchanged.
+- Updated `metadata.txt`, READMEs and the tool catalogue (`mcp_tools.py`) so the
+  MCP surface and `QGIS_LIVE_TOOLS` filtering stay in sync.
+
 ### Fixed
 - The loopback HTTP `/api/pyeval` route now forwards the write lease too. The
   file channel already did; without it a write sent over HTTP skipped the

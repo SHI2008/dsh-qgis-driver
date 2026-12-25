@@ -856,3 +856,30 @@ await ok('an alias can target several real parameters', async () => {
   assert.equal(seen[0].path, undefined)
   assert.equal(seen[1].path, 'b.gpkg')
 })
+
+await ok('the plugin serves MCP over the same HTTP server', () => {
+  const api = fs.readFileSync(new URL('../../qgis-plugin/http_api.py', import.meta.url), 'utf8')
+  assert.match(api, /self\.path == "\/mcp"/)
+  assert.match(api, /def _mcp\(self, msg\):/)
+  assert.match(api, /method == "tools\/call"/)
+  assert.match(api, /"Mcp-Session-Id"/)
+})
+
+await ok('the stdio shim defaults to this plugin and the file channel', () => {
+  const shim = fs.readFileSync(new URL('../../qgis-plugin/mcp_stdio.py', import.meta.url), 'utf8')
+  assert.match(shim, /QGIS_LIVE_PLUGIN", "dsh_qgis_driver"/)
+  assert.match(shim, /commands\.jsonl/)
+  assert.match(shim, /results\.jsonl/)
+  assert.match(shim, /mimeType/)
+})
+
+await ok('the plugin adds an MCP control panel and keeps headless start()', () => {
+  const init = fs.readFileSync(new URL('../../qgis-plugin/__init__.py', import.meta.url), 'utf8')
+  const panel = fs.readFileSync(new URL('../../qgis-plugin/mcp_panel.py', import.meta.url), 'utf8')
+  const metadata = fs.readFileSync(new URL('../../qgis-plugin/metadata.txt', import.meta.url), 'utf8')
+  assert.match(init, /addPluginToMenu\("dsh-qgis-driver"/)
+  assert.match(init, /def _start\(self, base=None\):/)
+  assert.match(panel, /def build_sections\(plugin\):/)
+  assert.match(panel, /mcp_stdio\.py/)
+  assert.match(metadata, /MCP control panel/i)
+})

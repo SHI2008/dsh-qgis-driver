@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Based on QGIS Live Harness by yamamoto-ryuzo (GPL-3.0); modified.
-"""dsh_qgis_driver — QGIS as an execution service for DSH.
+"""dsh_qgis_driver — QGIS as an execution service for DSH and MCP clients.
 
-There is no menu, no dock and no settings dialog. Enable the plugin (or start
-QGIS from the DSH bundle) and it publishes a live dir plus a loopback token in
-~/.qgis-live/; everything after that is driven through live_driver.py and
-http_api.py. Disable the plugin in the QGIS plugin manager to stop the service.
+Enable the plugin (or start QGIS from the DSH bundle) and it publishes a live
+dir plus a loopback token in ~/.qgis-live/; clients drive it through
+live_driver.py, the REST/MCP HTTP server in http_api.py, or mcp_stdio.py.
+Plugins > dsh-qgis-driver > MCP Control Panel shows the connection config.
+Disable the plugin in the QGIS plugin manager to stop the service.
 """
 
 import json
@@ -68,12 +69,116 @@ class DshQgisDriverPlugin:
         self.driver = None
         self._http = None
         self._reg_path = None
+        self._actions = []
+        self._panel = None
 
     def initGui(self):
+        self._add_ui()
         self._start()
+        self._auto_open_panel()
 
     def unload(self):
+        self._remove_ui()
         self._stop()
+
+    # ---- QGIS UI ----
+
+    def _add_ui(self):
+        if self.iface is None:
+            return
+        try:
+            from qgis.PyQt.QtCore import QCoreApplication
+            from qgis.PyQt.QtGui import QIcon
+            try:
+                # Qt 6 (QGIS 4): QAction lives in QtGui.
+                from qgis.PyQt.QtGui import QAction
+            except ImportError:
+                from qgis.PyQt.QtWidgets import QAction
+            try:
+                parent = self.iface.mainWindow()
+            except Exception:
+                parent = None
+            action = QAction(
+                QIcon(os.path.join(os.path.dirname(__file__), "icon.png")),
+                QCoreApplication.translate(
+                    "dsh_qgis_driver", "MCP Control Panel"), parent)
+            action.setToolTip(QCoreApplication.translate(
+                "dsh_qgis_driver",
+                "Show MCP / REST connection info for dsh_qgis_driver"))
+            action.triggered.connect(self._open_mcp_panel)
+            try:
+                self.iface.addPluginToMenu("dsh-qgis-driver", action)
+            except Exception:  # nosec B110  # menu is cosmetic
+                pass
+            try:
+                self.iface.addToolBarIcon(action)
+            except Exception:  # nosec B110  # toolbar is cosmetic
+                pass
+            self._actions.append(action)
+        except Exception:
+            _log("dsh_qgis_driver UI actions failed:\n"
+                 + traceback.format_exc())
+
+    def _remove_ui(self):
+        for action in self._actions:
+            try:
+                self.iface.removePluginMenu("dsh-qgis-driver", action)
+            except Exception:  # nosec B110  # already gone
+                pass
+            try:
+                self.iface.removeToolBarIcon(action)
+            except Exception:  # nosec B110  # already gone
+                pass
+        self._actions = []
+        panel = self._panel
+        self._panel = None
+        if panel is not None:
+            try:
+                panel.close()
+                panel.deleteLater()
+            except Exception:  # nosec B110  # Qt object may already be gone
+                pass
+
+    def _open_mcp_panel(self):
+        if self.iface is None:
+            return None
+        try:
+            panel = self._panel
+            if panel is not None:
+                try:
+                    panel.show()
+                    panel.raise_()
+                    panel.activateWindow()
+                    return panel
+                except Exception:  # nosec B110  # recreate a dead panel
+                    self._panel = None
+            from .mcp_panel import show_dialog
+            self._panel = show_dialog(self)
+            return self._panel
+        except Exception:
+            _log("dsh_qgis_driver MCP panel failed:\n"
+                 + traceback.format_exc())
+            return None
+
+    def _auto_open_panel(self):
+        if self.iface is None or self.driver is None:
+            return
+        try:
+            from qgis.PyQt.QtCore import QSettings
+            settings = QSettings()
+            key = "dsh_qgis_driver/mcp_panel_shown"
+            if not settings.value(key, False, type=bool):
+                settings.setValue(key, True)
+                # Let QGIS finish building its main window before the
+                # non-modal panel appears on first enable.
+                try:
+                    from qgis.PyQt.QtCore import QTimer
+                    QTimer.singleShot(700, self._open_mcp_panel)
+                except Exception:  # nosec B110  # fall back to immediate show
+                    self._open_mcp_panel()
+        except Exception:
+            _log("dsh_qgis_driver auto-open panel failed:\n"
+                 + traceback.format_exc())
 
     def _start(self, base=None):
         # `base` lets a launcher (scripts/qgis-headless.py) put the command

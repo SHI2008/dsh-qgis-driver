@@ -14,22 +14,29 @@
 > be merged upstream. Copyright in the original work remains with its author.
 > See `LICENSE` and `NOTICE` at the repository root.
 
-> **搭配使用.** 该插件建议与 `@local/dsh-qgis-driver`（DeepSeek Harness 侧 bundle）
-> 组合使用：本插件只提供服务端，工具调用由那个 bundle 发起。
+> **搭配使用.** 该插件可与 `@local/dsh-qgis-driver`（DeepSeek Harness 侧 bundle）
+> 组合使用；也可以通过内置 MCP 服务或 REST/JSONL 接口被其他客户端驱动。
 >
-> **Use it with the bundle.** This plugin is the service side only; it is meant to be
-> driven by the `@local/dsh-qgis-driver` bundle in DeepSeek Harness, which supplies the
-> `qgis_*` tools.
+> **Use it with DSH or any MCP client.** The bundle supplies the high-level
+> `qgis_*` tools; other clients can use the MCP endpoint (/mcp), the stdio shim,
+> or the REST/JSONL surface directly.
 
 ## What it is
 
-A headless execution service inside QGIS: it turns the running process into a
-local control surface that an agent drives. No dock, no menu, no dialog. Enable
-the plugin and it starts; disable it and it stops.
+A local execution service inside QGIS: it turns the running process into a
+control surface that an agent drives. Enable the plugin and it starts; disable
+it and it stops. A small **MCP Control Panel** (Plugins > dsh-qgis-driver,
+also opened once on first enable) shows the session status and copy-ready
+stdio/HTTP MCP configurations.
 
-- **One channel, one machine.** A file-JSONL channel plus a `127.0.0.1` REST
-  server, both token-authenticated with a per-session token written to a
-  user-only registry file. There is no remote mode and no stable API key.
+- **One local service, several clients.** A file-JSONL channel plus a
+  `127.0.0.1` server that speaks both REST and MCP Streamable HTTP (/mcp),
+  token-authenticated with a per-session token written to a user-only registry
+  file. `mcp_stdio.py` bridges stdio MCP clients (Claude Desktop, Codex, etc.)
+  over the same file channel. There is no remote mode and no stable API key.
+- **MCP tools:** `qgis_pyeval`, `qgis_pyeval_async`, `qgis_pyeval_group`,
+  `qgis_task_status`, `qgis_task_cancel`, `qgis_screenshot`, `qgis_status`,
+  `qgis_write_lock`, `qgis_audit`.
 - **Commands:** `pyeval` (arbitrary Python on the GUI thread, optional
   `timeout`), `pyeval_group` + `task_status` / `task_cancel` (worker pools),
   `screenshot`, `write_lock` (instance write lease), `audit` (read back the
@@ -47,13 +54,20 @@ Drop `dsh_qgis_driver` into your QGIS profile's `python/plugins` directory and
 enable it in *Plugins → Manage and Install Plugins*. The client finds it through
 `~/.qgis-live`.
 
+For an MCP client, open **Plugins → dsh-qgis-driver → MCP Control Panel** and
+copy either the stdio configuration (`mcp_stdio.py`) or the HTTP configuration
+(`http://127.0.0.1:<port>/mcp` with `Authorization: Bearer <token>`).
+
 ## Layout
 
 | file | role |
 | --- | --- |
 | `__init__.py` | plugin entry: start the driver, publish the registry file |
+| `mcp_panel.py` | MCP control panel: status + copyable stdio/HTTP/REST configs |
+| `mcp_tools.py` | shared MCP tool catalogue (HTTP endpoint + stdio shim) |
+| `mcp_stdio.py` | standalone STDIO MCP bridge over the file channel |
 | `live_driver.py` | command loop, task registry, write lease, audit log |
-| `http_api.py` | local REST surface over the same command types |
+| `http_api.py` | local REST + MCP Streamable HTTP surface over the same command types |
 | `profile_store.py` | shared profile-directory resolution |
 | `layer_org.py`, `scale_style.py` | layer organization / scale styling services |
 

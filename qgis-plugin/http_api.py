@@ -2,9 +2,10 @@
 # Based on QGIS Live Harness by yamamoto-ryuzo (GPL-3.0); modified.
 """HTTP server built into dsh_qgis_driver. Standard library only.
 
-Serves a plain REST surface on one port, so AI tools/apps can drive QGIS
-with nothing but HTTP POST.
+Serves a plain REST surface and an MCP Streamable HTTP endpoint on one port,
+so AI tools/apps can drive QGIS with nothing but HTTP POST.
 
+  POST /mcp              MCP JSON-RPC (initialize/tools/list/tools/call/ping)
   POST /api/cmd          dispatch the command JSON as-is ({"type":"status"} etc.)
   POST /api/pyeval       {"code": "..."} -> {"result": ...} | {"error": ...}
   POST /api/pyeval_async {"code": "..."} -> {"task_id": "..."} (background task)
@@ -14,7 +15,7 @@ with nothing but HTTP POST.
   POST /api/pyeval_group {"tasks": [{"name","code"}], "max_workers": 4}
   POST /api/screenshot   {"path": "...?", "target": "..."}
                          -> PNG binary (Content-Type: image/png)
-  GET  /api/tools        tool spec JSON (for function-calling AIs to read)
+  GET  /api/tools        MCP tool spec JSON (for function-calling AIs to read)
   GET  /api/status       result of the status command
   GET  /api/health       {"ok": true, "pid": ...}
 
@@ -37,6 +38,7 @@ Auth:
                      Unset or "*" allows everything.
 """
 
+import base64
 import hmac
 import json
 import os
@@ -46,43 +48,30 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-TOOLS = [
-    {
-        "name": "qgis_pyeval",
-        "description":
-            "Execute arbitrary Python inside the running QGIS process "
-            "(GUI thread). Namespace has iface/QgsProject/QgsApplication/"
-            "driver. Expressions return their value; statements return "
-            "the `result` variable.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "code": {"type": "string"},
-            },
-            "required": ["code"],
-        },
-    },
-    {
-        "name": "qgis_screenshot",
-        "description":
-            "Capture PNG of the live map canvas. "
-            "target: canvas|mainwindow. Returns the image.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "target": {"type": "string"},
-            },
-        },
-    },
-    {
-        "name": "qgis_status",
-        "description":
-            "Driver status: pid, http port, loaded plugins and which have "
-            "live drivers / views.",
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-]
+try:
+    from .mcp_tools import (
+        PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
+        negotiate_protocol, tool_command_type, tools_for,
+    )
+except ImportError:  # standalone import from a copied directory
+    from mcp_tools import (
+        PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
+        negotiate_protocol, tool_command_type, tools_for,
+    )
+
+
+def _content_text(value):
+    if isinstance(value, str):
+        text = value
+    else:
+        text = json.dumps(value, ensure_ascii=False, indent=2)
+    return {"content": [{"type": "text", "text": text}]}
+
+
+def _content_error(message):
+    return {"content": [{"type": "text", "text": str(message)}],
+            "isError": True}
+
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "qgis-live/0.3"
@@ -153,7 +142,7 @@ class _Handler(BaseHTTPRequestHandler):
         return allow is None or ctype in allow
 
     def _tools(self):
-        return [t for t in TOOLS if self._allowed(t["name"][len("qgis_"):])]
+        return tools_for(self.server.allowed)
 
     def _read_body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -198,6 +187,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             rep = self._dispatch({"type": "task_status", "task_id": task_id})
             self._json(200 if "error" not in rep else 500, rep)
+        elif self.path == "/mcp":
+            # Streamable HTTP GET (SSE stream) is not offered; POST /mcp is.
+            self._json(405, {"error": "method not allowed"}, {"Allow": "POST"})
         else:
             self._json(404, {"error": "not found"})
 
@@ -231,6 +223,8 @@ class _Handler(BaseHTTPRequestHandler):
                             "task_ids": data.get("task_ids") or []})
         elif self.path == "/api/screenshot":
             self._api_shot(data.get("path"), data.get("target"))
+        elif self.path == "/mcp":
+            self._mcp(data)
         else:
             self._json(404, {"error": "not found"})
 
@@ -266,6 +260,96 @@ class _Handler(BaseHTTPRequestHandler):
             self.wfile.write(png)
         except Exception as e:
             self._json(500, {"error": repr(e)})
+
+    # ---- MCP (Streamable HTTP, JSON responses only) ----
+
+    def _mcp(self, msg):
+        if not isinstance(msg, dict):
+            self._json(400, {"jsonrpc": "2.0", "id": None,
+                             "error": {"code": -32600,
+                                       "message": "invalid request"}})
+            return
+        method = msg.get("method") or ""
+        mid = msg.get("id")
+        if method.startswith("notifications/") or "id" not in msg:
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if method == "initialize":
+            params = msg.get("params") or {}
+            self._json(200, {
+                "jsonrpc": "2.0", "id": mid,
+                "result": {
+                    "protocolVersion": negotiate_protocol(
+                        params.get("protocolVersion")),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": SERVER_NAME,
+                                   "version": SERVER_VERSION},
+                    "instructions": (
+                        "Live QGIS on this machine. Call qgis_status first. "
+                        "qgis_pyeval runs PyQGIS on the GUI thread; "
+                        "qgis_screenshot needs a visible QGIS window."),
+                },
+            }, {"Mcp-Session-Id": uuid.uuid4().hex})
+            return
+        if method == "ping":
+            self._json(200, {"jsonrpc": "2.0", "id": mid, "result": {}})
+            return
+        if method == "tools/list":
+            self._json(200, {"jsonrpc": "2.0", "id": mid,
+                             "result": {"tools": self._tools()}})
+            return
+        if method == "tools/call":
+            params = msg.get("params") or {}
+            result = self._mcp_tool_call(params.get("name"),
+                                         params.get("arguments") or {})
+            self._json(200, {"jsonrpc": "2.0", "id": mid, "result": result})
+            return
+        self._json(200, {
+            "jsonrpc": "2.0", "id": mid,
+            "error": {"code": -32601,
+                      "message": f"method not found: {method}"},
+        })
+
+    def _mcp_tool_call(self, name, args):
+        ctype = tool_command_type(name)
+        if ctype is None:
+            return _content_error(f"unknown tool: {name}")
+        if not self._allowed(ctype):
+            return _content_error(f"tool '{name}' disabled (QGIS_LIVE_TOOLS)")
+        if ctype == "screenshot":
+            return self._mcp_shot(args)
+        if not isinstance(args, dict):
+            return _content_error("arguments must be an object")
+        cmd = {"type": ctype, "id": f"http-{uuid.uuid4().hex[:8]}"}
+        cmd.update({k: v for k, v in args.items() if v is not None})
+        rep = self._dispatch(cmd)
+        if "error" in rep:
+            return _content_error(rep["error"])
+        return _content_text(rep.get("result"))
+
+    def _mcp_shot(self, args):
+        if not isinstance(args, dict):
+            return _content_error("arguments must be an object")
+        path = args.get("path") or os.path.join(
+            tempfile.gettempdir(), f"qgis-shot-{uuid.uuid4().hex[:8]}.png")
+        cmd = {"type": "screenshot", "path": path,
+               "id": f"http-{uuid.uuid4().hex[:8]}"}
+        if args.get("target"):
+            cmd["target"] = args["target"]
+        rep = self._dispatch(cmd)
+        if "error" in rep:
+            return _content_error(rep["error"])
+        try:
+            with open(rep["result"], "rb") as f:
+                return {"content": [{
+                    "type": "image",
+                    "data": base64.b64encode(f.read()).decode("ascii"),
+                    "mimeType": "image/png",
+                }]}
+        except Exception as e:
+            return _content_error(repr(e))
 
 
 def start_http(driver, port=0, token=None, allowed=None):

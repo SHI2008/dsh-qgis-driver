@@ -11,7 +11,7 @@ This repository ships **two artifacts** that work together:
 
 | Artifact | What it is | Where |
 | --- | --- | --- |
-| `dsh_qgis_driver` | QGIS plugin: a headless execution service. No dock, no menu, no settings — enable it and it starts. | `qgis-plugin/` |
+| `dsh_qgis_driver` | QGIS plugin: a local execution service with REST, MCP Streamable HTTP (`/mcp`), a stdio MCP shim, and an MCP control panel. | `qgis-plugin/` |
 | `@local/dsh-qgis-driver` | DSH bundle: the `qgis_*` tools, the permission switch, and three bundled skills. | `dsh-tools/` |
 
 The plugin is derived from [QGIS Live Harness](https://github.com/yamamoto-ryuzo/QGIS-Live-Harness)
@@ -37,6 +37,14 @@ live dir) to `~/.qgis-live/`. The bundle picks the newest live entry, talks to i
 through `commands.jsonl`/`results.jsonl` (`/api/cmd` over HTTP as a fallback),
 and reports a heartbeat-file-backed status. **No address, port or key to
 configure** — that is why the settings page has nothing to type.
+
+Non-DSH clients can drive the same service through MCP: open **Plugins →
+dsh-qgis-driver → MCP Control Panel** inside QGIS to copy the streamable HTTP
+configuration (`http://127.0.0.1:<port>/mcp`) or the stdio shim configuration
+(`qgis-plugin/mcp_stdio.py`). Tools exposed there are the plugin's live
+commands: `qgis_pyeval`, `qgis_pyeval_async`, `qgis_pyeval_group`,
+`qgis_task_status`, `qgis_task_cancel`, `qgis_screenshot`, `qgis_status`,
+`qgis_write_lock` and `qgis_audit`.
 
 Only `127.0.0.1` is bound, and every HTTP call carries the per-session token.
 
