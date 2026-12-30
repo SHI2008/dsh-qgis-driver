@@ -10,6 +10,7 @@ configurations and the REST example.
 import json
 import os
 import shutil
+import subprocess
 
 try:
     from .mcp_tools import TOOLS
@@ -37,17 +38,51 @@ def _node_exe():
     return "node"
 
 
+def _is_electron_node(exe):
+    """True when the executable is an Electron binary that needs Node mode."""
+    if os.environ.get("QGIS_MCP_NODE_ELECTRON") == "1":
+        return True
+    name = os.path.basename(str(exe or "")).lower()
+    return "deepseek harness" in name or name in ("electron", "electron.exe")
+
+
+def _mcp_server_file(plugin_dir):
+    """Locate mcp-server.mjs in an installed zip or a repo checkout."""
+    explicit = os.environ.get("QGIS_MCP_SERVER", "").strip()
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    for candidate in (
+        os.path.join(plugin_dir, "mcp-server.mjs"),
+        os.path.join(plugin_dir, "..", "dsh-tools", "mcp-server.mjs"),
+    ):
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    return os.path.join(plugin_dir, "mcp-server.mjs")
+
+
+def _node_env(node):
+    env = os.environ.copy()
+    if _is_electron_node(node):
+        env["ELECTRON_RUN_AS_NODE"] = "1"
+    return env
+
+
 def _stdio_config(plugin_dir):
-    server = os.path.join(plugin_dir, "mcp-server.mjs")
+    node = _node_exe()
+    server = _mcp_server_file(plugin_dir)
     env = {
         "QGIS_LIVE_PLUGIN": "dsh_qgis_driver",
-        "QGIS_MCP_SCOPE": "write",
+        "QGIS_MCP_SCOPE": os.environ.get("QGIS_MCP_SCOPE", "write"),
     }
+    if _is_electron_node(node):
+        # DSH launches QGIS with its own Electron binary as QGIS_MCP_NODE;
+        # clients spawning that binary need Electron's Node mode flag.
+        env["ELECTRON_RUN_AS_NODE"] = "1"
     if os.environ.get("QGIS_LIVE_REGISTRY"):
         env["QGIS_LIVE_REGISTRY"] = os.environ["QGIS_LIVE_REGISTRY"]
     return json.dumps(
         {"mcpServers": {"qgis-driver": {
-            "command": _node_exe(),
+            "command": node,
             "args": [server],
             "env": env,
         }}},
@@ -91,6 +126,21 @@ def _tools_text():
             break
         except Exception:
             tools = None
+    if not tools:
+        node = _node_exe()
+        server = _mcp_server_file(here)
+        if os.path.isfile(server):
+            try:
+                r = subprocess.run(
+                    [node, server, "--dump-tools"],
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=20, env=_node_env(node))
+                if r.returncode == 0 and r.stdout.strip():
+                    loaded = json.loads(r.stdout)
+                    if isinstance(loaded, list) and loaded:
+                        tools = loaded
+            except Exception:
+                tools = None
     if not tools:
         tools = TOOLS
     lines = []
@@ -212,6 +262,7 @@ def show_dialog(plugin):
     tabs = QTabWidget(dlg)
     lay.addWidget(tabs, 1)
     widgets = {}
+    copy_buttons = []
 
     def _text_tab(key, title, buttons):
         w = QWidget(dlg)
@@ -227,6 +278,7 @@ def show_dialog(plugin):
             b = QPushButton(label, w)
             b.clicked.connect(lambda _=False, k=snippet_key: _copy(k))
             row.addWidget(b)
+            copy_buttons.append((b, snippet_key))
         v.addLayout(row)
         tabs.addTab(w, title)
         widgets[key] = edit
@@ -237,6 +289,9 @@ def show_dialog(plugin):
         if text:
             QApplication.clipboard().setText(str(text))
             status_lbl.setText(_tr("Copied to clipboard."))
+        else:
+            status_lbl.setText(_tr(
+                "Nothing to copy yet: start the live service, then press Refresh."))
 
     _text_tab("mcp", "MCP", [
         (_tr("Copy stdio config"), "stdio"),
@@ -265,6 +320,9 @@ def show_dialog(plugin):
             f"live_dir: {f.get('livedir')}\n"
             f"registry: {f.get('reg')}\n"
             f"token: {f.get('token')}\n")
+        available = s.get("snippets", {})
+        for button, key in copy_buttons:
+            button.setEnabled(bool(available.get(key)))
 
     refresh.clicked.connect(_refresh)
     _refresh()

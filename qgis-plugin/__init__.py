@@ -86,6 +86,8 @@ class DshQgisDriverPlugin:
     def _add_ui(self):
         if self.iface is None:
             return
+        if self._actions:
+            return
         try:
             from qgis.PyQt.QtCore import QCoreApplication
             from qgis.PyQt.QtGui import QIcon
@@ -140,7 +142,7 @@ class DshQgisDriverPlugin:
                 pass
 
     def _open_mcp_panel(self):
-        if self.iface is None:
+        if self.iface is None or self.driver is None:
             return None
         try:
             panel = self._panel
@@ -173,12 +175,17 @@ class DshQgisDriverPlugin:
                 # non-modal panel appears on first enable.
                 try:
                     from qgis.PyQt.QtCore import QTimer
-                    QTimer.singleShot(700, self._open_mcp_panel)
+                    QTimer.singleShot(700, self._auto_open_panel_now)
                 except Exception:  # nosec B110  # fall back to immediate show
                     self._open_mcp_panel()
         except Exception:
             _log("dsh_qgis_driver auto-open panel failed:\n"
                  + traceback.format_exc())
+
+    def _auto_open_panel_now(self):
+        if self.iface is None or self.driver is None:
+            return
+        self._open_mcp_panel()
 
     def _start(self, base=None):
         # `base` lets a launcher (scripts/qgis-headless.py) put the command

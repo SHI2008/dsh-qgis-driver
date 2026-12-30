@@ -30,6 +30,19 @@ Versions are kept in sync with `version` in `metadata.txt`.
   MCP surface and `QGIS_LIVE_TOOLS` filtering stay in sync.
 
 ### Fixed
+- MCP Control Panel: the stdio config now resolves `mcp-server.mjs` from
+  both the installed zip and a repo checkout, and sets `ELECTRON_RUN_AS_NODE=1`
+  for Electron-based Node binaries (DSH). The tool list and `/api/tools` fall
+  back to `mcp-server.mjs --dump-tools`, so a repo checkout reports the same
+  ten tools instead of the legacy nine; copy buttons are disabled when no
+  snippet is available.
+- Repeated `initGui` calls no longer add a second MCP Control Panel menu or
+  toolbar action, and the delayed first-open timer re-checks that both iface
+  and driver exist before showing the panel.
+- The Node MCP bridge accepts the same DSH parameter aliases (`alg`, `out`,
+  `bbox`, `parameters`, ...), validates missing/unknown actions and array
+  enums up front, and spills oversized results to `result_*.txt` with the
+  file path in the truncation note.
 - Fixed `tools.js` prelude-cache name collisions: `qgis_layer list`,
   `qgis_layout list` and `qgis_feature query` overwrote the shared `_lim`/`_names`
   helpers with local values, so after the first cached prelude call the next

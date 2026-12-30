@@ -235,7 +235,7 @@ await ok('the batch body clears the batched key per item', () => {
 // ---------- output + skills
 await ok('a feature query says whether it truncated', () => {
   const src = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
-  assert.match(src, /'count': len\(rows\), 'limit': _lim, 'truncated': _trunc/)
+  assert.match(src, /'count': len\(rows\), 'limit': _nlim, 'truncated': _trunc/)
   assert.match(src, /'total': int\(l\.featureCount\(\)\) if not expr else None, 'rows': rows/)
 })
 
@@ -522,10 +522,10 @@ await ok('a write waits for the lease instead of failing at once', () => {
 // return the same bounded shape `qgis_analysis list` uses.
 await ok('both list actions report count, total and truncated', () => {
   const src = fs.readFileSync(new URL('../tools.js', import.meta.url), 'utf8')
-  const bounded = src.match(/'truncated': len\(_all\) > _lim/g) || []
+  const bounded = src.match(/'truncated': len\(_all\) > _nlim/g) || []
   assert.equal(bounded.length, 2, 'layers and layouts share the bounded shape')
-  assert.match(src, /'layers': _all\[:_lim\]/, 'layers are cut to the limit')
-  assert.match(src, /'layouts': _all\[:_lim\]/, 'layouts are cut to the limit')
+  assert.match(src, /'layers': _all\[:_nlim\]/, 'layers are cut to the limit')
+  assert.match(src, /'layouts': _all\[:_nlim\]/, 'layouts are cut to the limit')
   assert.match(src, /list: default 200, max 1000/, 'the limit is documented')
 })
 
@@ -902,4 +902,21 @@ await ok('the MCP stdio server waits for an in-flight call before exiting on std
   assert.match(server, /let pending = 0/)
   assert.match(server, /stdinEnded = true/)
   assert.match(server, /pending === 0/)
+})
+
+await ok('the MCP panel config works from a repo checkout and with Electron Node', () => {
+  const panel = fs.readFileSync(new URL('../../qgis-plugin/mcp_panel.py', import.meta.url), 'utf8')
+  assert.match(panel, /def _mcp_server_file\(plugin_dir\):/)
+  assert.match(panel, /dsh-tools", "mcp-server\.mjs"/)
+  assert.match(panel, /ELECTRON_RUN_AS_NODE/)
+  assert.match(panel, /--dump-tools/)
+  assert.match(panel, /button\.setEnabled\(bool\(available\.get\(key\)\)\)/)
+})
+
+await ok('the MCP server accepts DSH parameter aliases and spills oversized results', () => {
+  const server = fs.readFileSync(new URL('../mcp-server.mjs', import.meta.url), 'utf8')
+  assert.match(server, /const PARAM_ALIASES = \{/)
+  assert.match(server, /out: \['output', 'path'\]/)
+  assert.match(server, /result_\$\{Date\.now\(\)\}/)
+  assert.match(server, /const allowed = Array\.isArray\(prop\.enum\)/)
 })

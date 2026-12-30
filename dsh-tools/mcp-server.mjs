@@ -261,7 +261,17 @@ function asText(value) {
   const text = typeof value === 'string' ? value : JSON.stringify(value)
   const max = Math.max(4000, Number(process.env.QGIS_MCP_MAX_RESULT_CHARS || process.env.QGIS_LIVE_MAX_RESULT_CHARS) || 60000)
   if (text.length <= max) return text
-  return text.slice(0, max) + `\n… output truncated: ${text.length} characters total`
+  let note
+  try {
+    const dir = path.join(os.tmpdir(), 'dsh-qgis-driver')
+    fs.mkdirSync(dir, { recursive: true })
+    const file = path.join(dir, `result_${Date.now()}_${Math.random().toString(16).slice(2, 8)}.txt`)
+    fs.writeFileSync(file, text, 'utf8')
+    note = `\n… output truncated: ${text.length} characters total, the first ${max} are shown; the full result is in ${file} (read it with limit/fields, or inspect the file).`
+  } catch {
+    note = `\n… output truncated: ${text.length} characters total, the first ${max} are shown.`
+  }
+  return text.slice(0, max) + note
 }
 
 const stringOutput = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] }
@@ -304,8 +314,47 @@ function prepareArgs(def, raw) {
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('arguments must be an object')
   const schema = def.parameters || { type: 'object', properties: {} }
   const props = schema.properties || {}
+  const known = Object.keys(props)
+  const norm = { ...raw }
+  // Same forgiving aliases as the DSH guard: a model's first guess should not
+  // cost a round trip just because it said `out` or `bbox`.
+  const PARAM_ALIASES = {
+    alg: 'algorithm', algorithm_id: 'algorithm',
+    parameters: 'params', algorithm_params: 'params',
+    geometryType: 'geometry_type', geom_type: 'geometry_type',
+    type: 'geometry_type',
+    item_type: 'kind',
+    item: 'items',
+    bbox: 'extent', bounds: 'extent',
+    fill_color: 'color', line_color: 'outline_color',
+    label: 'label_field',
+    file: ['path', 'output'], out: ['output', 'path'],
+    output_path: ['output', 'path'],
+    name: ['layout_name', 'name'],
+  }
+  for (const [from, targets] of Object.entries(PARAM_ALIASES)) {
+    if (norm[from] === undefined || known.includes(from)) continue
+    const list = Array.isArray(targets) ? targets : [targets]
+    const to = list.find((t) => known.includes(t) && norm[t] === undefined)
+    if (!to) continue
+    norm[to] = norm[from]
+    delete norm[from]
+  }
+  const actionProp = props.action
+  if (actionProp && Array.isArray(actionProp.enum)) {
+    const action = norm.action
+    if (action == null || action === '') {
+      throw new Error(`${def.name}: action is required - one of ${actionProp.enum.join(', ')}`)
+    }
+    if (!actionProp.enum.includes(action)) {
+      const near = nearestName(action, actionProp.enum)
+      throw new Error(`${def.name}: unknown action "${action}"`
+        + (near ? ` - did you mean "${near}"?` : '')
+        + `; valid actions: ${actionProp.enum.join(', ')}`)
+    }
+  }
   const out = {}
-  for (const [key, value] of Object.entries(raw)) {
+  for (const [key, value] of Object.entries(norm)) {
     if (!(key in props)) {
       const near = nearestName(key, Object.keys(props))
       throw new Error(`${def.name}: unknown parameter "${key}"`
@@ -325,10 +374,18 @@ function prepareArgs(def, raw) {
     if (prop.type === 'object' && typeof out[key] === 'string' && out[key].trim().startsWith('{')) {
       try { out[key] = JSON.parse(out[key]) } catch {}
     }
-    if (Array.isArray(prop.enum) && !prop.enum.includes(out[key])) {
-      const near = nearestName(out[key], prop.enum)
-      throw new Error(`${def.name}: invalid ${key} "${out[key]}"`
-        + (near ? ` - did you mean "${near}"?` : `; valid: ${prop.enum.join(', ')}`))
+    if (key !== 'action') {
+      const allowed = Array.isArray(prop.enum) ? prop.enum
+        : (prop.type === 'array' && prop.items && Array.isArray(prop.items.enum) ? prop.items.enum : null)
+      if (allowed) {
+        const values = Array.isArray(out[key]) ? out[key] : [out[key]]
+        for (const v of values) {
+          if (typeof v !== 'string' || allowed.includes(v)) continue
+          const near = nearestName(v, allowed)
+          throw new Error(`${def.name} ${out.action || ''}: invalid ${key} "${v}"`
+            + (near ? ` - did you mean "${near}"?` : `; valid: ${allowed.join(', ')}`))
+        }
+      }
     }
   }
   for (const key of schema.required || []) {

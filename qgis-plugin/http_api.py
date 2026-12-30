@@ -101,6 +101,35 @@ def _mcp_tools_file():
     return None
 
 
+def _node_mcp_tools():
+    """Dump the 10 DSH-compatible MCP tools from mcp-server.mjs.
+
+    The repo checkout has no generated mcp-tools.json (only the packed zip
+    carries it), so /api/tools used to fall back to the legacy 9-tool Python
+    list while /mcp already exposed the 10 tools.
+    """
+    node = _node_bin()
+    server = _mcp_server_path()
+    if not node or not server:
+        return None
+    try:
+        env = os.environ.copy()
+        if os.environ.get("QGIS_MCP_NODE_ELECTRON") == "1" or \
+                "deepseek harness" in os.path.basename(node).lower():
+            env["ELECTRON_RUN_AS_NODE"] = "1"
+        r = subprocess.run(
+            [node, server, "--dump-tools"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=20, env=env)
+        if r.returncode == 0 and r.stdout.strip():
+            loaded = json.loads(r.stdout)
+            if isinstance(loaded, list) and loaded:
+                return loaded
+    except Exception:
+        pass
+    return None
+
+
 class _Handler(BaseHTTPRequestHandler):
     server_version = "qgis-live/0.3"
     protocol_version = "HTTP/1.1"
@@ -170,7 +199,7 @@ class _Handler(BaseHTTPRequestHandler):
         return allow is None or ctype in allow
 
     def _tools(self):
-        return _mcp_tools_file() or tools_for(self.server.allowed)
+        return _mcp_tools_file() or _node_mcp_tools() or tools_for(self.server.allowed)
 
     def _read_body(self):
         n = int(self.headers.get("Content-Length") or 0)
