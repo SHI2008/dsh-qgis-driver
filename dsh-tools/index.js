@@ -544,6 +544,28 @@ function ensureProfilePlugin(root) {
   }
   try {
     fs.cpSync(src, staging, { recursive: true, filter: (p) => !/[\\/](\.git|__pycache__)([\\/]|$)/.test(p) })
+    // A GUI launch installs the plugin from the checkout into the QGIS
+    // profile. Ship the Node MCP bridge with it exactly as pack.mjs does for
+    // the plugin zip: without these files the panel's stdio config and
+    // /api/tools would fall back to the legacy 9-tool Python surface.
+    const bundle = fs.existsSync(path.join(repo, 'dsh-tools', 'mcp-server.mjs'))
+      ? path.join(repo, 'dsh-tools')
+      : repo
+    for (const [from, to] of [['tools.js', 'tools.mjs'], ['mcp-server.mjs', 'mcp-server.mjs']]) {
+      const source = path.join(bundle, from)
+      if (fs.existsSync(source)) fs.cpSync(source, path.join(staging, to))
+    }
+    const server = path.join(staging, 'mcp-server.mjs')
+    if (fs.existsSync(server)) {
+      const dumped = spawnSync(process.execPath, [server, '--dump-tools'], {
+        encoding: 'utf8',
+        timeout: 30000,
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      })
+      if (dumped.status === 0 && dumped.stdout && dumped.stdout.trim()) {
+        fs.writeFileSync(path.join(staging, 'mcp-tools.json'), dumped.stdout.trim() + '\n', 'utf8')
+      }
+    }
     fs.rmSync(dst, { recursive: true, force: true })
     fs.renameSync(staging, dst)
   } catch {

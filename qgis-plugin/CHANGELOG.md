@@ -30,6 +30,11 @@ Versions are kept in sync with `version` in `metadata.txt`.
   MCP surface and `QGIS_LIVE_TOOLS` filtering stay in sync.
 
 ### Fixed
+- GUI autostart now copies the Node MCP bridge (`tools.mjs`,
+  `mcp-server.mjs`, and generated `mcp-tools.json`) into the QGIS profile
+  plugin alongside the Python plugin, matching the plugin ZIP. Without those
+  files a GUI-installed profile lost the 10-tool MCP surface and the panel's
+  stdio configuration.
 - MCP Control Panel: the stdio config now resolves `mcp-server.mjs` from
   both the installed zip and a repo checkout, and sets `ELECTRON_RUN_AS_NODE=1`
   for Electron-based Node binaries (DSH). The tool list and `/api/tools` fall
