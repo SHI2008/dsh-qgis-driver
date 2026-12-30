@@ -27,12 +27,12 @@
       },
       "versions": [
         {
-          "version": "0.1.101-rc",
-          "publishTimestamp": 1798591475,
+          "version": "0.1.102-rc",
+          "publishTimestamp": 1798591811,
           "source": {
             "type": "git",
             "url": "https://github.com/SHI2008/dsh-qgis-driver",
-            "commit": "ef71f610a0cefd1ccc325dd175566c4d005172a8"
+            "commit": "35cca3a7cdf9384b11d9c967bea451687c80d917"
           }
         }
       ]
